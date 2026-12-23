@@ -2,6 +2,22 @@
 
 This document is a deeper walkthrough than `CLAUDE.md`. Read CLAUDE.md first for the elevator pitch and file map; come here when you need to understand how something actually works.
 
+## The Rust app
+
+`crates/` holds a port of `hyprv.exe` to Rust + GPUI. The process model is the same: one `hyprv-rdphost.exe` per session, over the IPC in `docs/IPC.md`. The rest of this document describes the C++ app; the counterparts are:
+
+| C++ | Rust |
+|---|---|
+| `VMManager` | `VmManager` in `crates/hyprv-core/src/vm/` |
+| `RdpHostClient` | `RdpClient` in `crates/hyprv-core/src/rdp.rs` |
+| `Settings`, `HyprvAppLog` | `settings.rs`, `log.rs` in `hyprv-core` |
+| `MainWindow`, `WindowManager` | `crates/hyprv/src/workspace.rs` |
+| `VmTabPage`, `RemoteHostTabPage` | `vm_tab.rs`, `remote_tab.rs`, sharing `session.rs` |
+| `ContentDialog`s | `dialogs.rs`: real top-level windows, so they stack above the guest |
+| XAML `MenuFlyout`s | `menus.rs`: Win32 menus, for the same reason |
+
+Three threads matter: GPUI's UI thread, the poll thread (`vm/poll.rs`; a light read each second and a full one every 5 s or after a change), and a guest-data thread, because guest IPs and KVP take seconds to read.
+
 ## Two processes
 
 ### `hyprv.exe` — the WinUI 3 app

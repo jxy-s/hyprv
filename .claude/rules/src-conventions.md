@@ -33,5 +33,6 @@ Each rule below loads automatically when you open a file under its path — you 
 | Persisted prefs, log path, real-`%LOCALAPPDATA%` | `.claude/rules/settings.md` (`src/app/settings/**`) |
 | IPC server / mstscax host (child) | `.claude/rules/rdphost.md` (`src/rdphost/**`) |
 | IPC wire contract (both processes) | `.claude/rules/shared-ipc.md` (`src/shared/**`) |
+| The Rust + GPUI app | `.claude/rules/rust.md` (`crates/**`) |
 | MSIX packaging + `.appinstaller` | the `release` skill |
 | Parallel-work file scoping | the `multi-agent` skill |

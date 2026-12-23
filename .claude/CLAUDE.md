@@ -9,9 +9,13 @@ A Hyper-V VM client for Windows. C++/WinRT + WinUI 3. From-scratch rewrite of th
 - **Out-of-process RDP host (`hyprv-rdphost.exe`).** VMPlex hosted the leaky `mstscax` ActiveX control in-process; closing a tab leaked handles+memory until the process died. hyprv spawns one child per VM tab to host mstscax over named-pipe IPC; closing a tab tears down the child so the parent's working set stays clean. Wire contract: `src/shared/RdpIpc.h`.
 - **Multi-window (tab tear-away).** A tab can be dragged out into its own `MainWindow` or onto another window's strip. A strong-ref `ui/WindowManager` registry keeps torn windows alive; the moved `TabViewItem` (+ its live `RdpHostClient` + rdphost child) re-parents intact via `AdoptMovedTab`. One window is `m_isPrimary` and persists geometry + open tabs. Gotchas #44–48.
 
+## Two implementations of the app
+
+`hyprv.exe` exists twice: the C++/WinUI 3 app in `src/app/`, and its Rust + GPUI port in `crates/` with packaging in `packaging/`. Both use the C++ `hyprv-rdphost.exe`, the same IPC contract and the same `settings.json`. Rules for the Rust app: `.claude/rules/rust.md`. Everything below about WinUI, XAML and coroutines applies to the C++ app only; the Hyper-V, WMI and mstscax gotchas apply to both.
+
 ## Repository layout
 
-All C++ source is under `src/`: `src/app/` = main WinUI 3 app (`hyprv.exe`); `src/rdphost/` = out-of-process mstscax host (`hyprv-rdphost.exe`); `src/shared/RdpIpc.h` = the IPC wire contract shared by both. Intermediates → `src/obj/`, final binaries → `bin/` (both gitignored). For where a concern lives, see `.claude/rules/src-conventions.md` (area index) → the per-area rules, and the `multi-agent` skill for parallel-work scoping.
+The Rust app is in `crates/`. All C++ source is under `src/`: `src/app/` = main WinUI 3 app (`hyprv.exe`); `src/rdphost/` = out-of-process mstscax host (`hyprv-rdphost.exe`); `src/shared/RdpIpc.h` = the IPC wire contract shared by both. Intermediates → `src/obj/`, final binaries → `bin/` (both gitignored). For where a concern lives, see `.claude/rules/src-conventions.md` (area index) → the per-area rules, and the `multi-agent` skill for parallel-work scoping.
 
 ## Build / release
 

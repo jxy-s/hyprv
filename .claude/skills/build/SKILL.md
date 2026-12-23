@@ -5,6 +5,8 @@ description: Build the hyprv solution from PowerShell using VS 2026 DevShell + m
 
 # Build hyprv
 
+This covers the C++ solution, which also builds the `hyprv-rdphost.exe` the Rust app needs. For the Rust app itself see `.claude/rules/rust.md`: `cargo build -p hyprv`.
+
 ## Prerequisite (one-time per clone)
 
 NuGet packages are gitignored. Before the first build of a fresh checkout, restore them:

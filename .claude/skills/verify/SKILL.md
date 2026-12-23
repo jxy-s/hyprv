@@ -5,6 +5,8 @@ description: Validate a hyprv code change by running the built binary and inspec
 
 # Verify a hyprv change
 
+For the Rust app, run it with `--data-dir <temp dir>` so the log and settings below live there and your saved tabs don't reconnect (`.claude/rules/rust.md`).
+
 Building proves the code compiles. Verifying proves it does what you intended. For most changes you need the user to drive the UI — but a lot can be checked from the log file alone.
 
 ## When to use this skill
