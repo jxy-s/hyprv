@@ -31,6 +31,9 @@ Release/
 *.sdf
 *.tlog
 
+# ---- Cargo ----
+/target/
+
 # ---- NuGet ----
 packages/
 

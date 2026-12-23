@@ -1,0 +1,33 @@
+#include "version.h"
+
+// GPUI loads its window icon from ID 1.
+1 ICON "../../src/resources/hyprv.ico"
+
+1 VERSIONINFO
+ FILEVERSION    VERSION
+ PRODUCTVERSION VERSION
+ FILEFLAGSMASK  0x3fL
+ FILEFLAGS      0x0L
+ FILEOS         0x40004L
+ FILETYPE       0x1L
+ FILESUBTYPE    0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName",      "jxy-s"
+            VALUE "FileDescription",  "hyprv - Hyper-V Manager"
+            VALUE "FileVersion",      VERSION_STRING
+            VALUE "InternalName",     "hyprv"
+            VALUE "LegalCopyright",   "Copyright (C) 2026 jxy-s"
+            VALUE "OriginalFilename", "hyprv.exe"
+            VALUE "ProductName",      "hyprv"
+            VALUE "ProductVersion",   VERSION_STRING
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
