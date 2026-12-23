@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Installed apps re-read this file from the root Uri and update when its root Version is
+     higher. App Installer picks the bundle's package for the device's architecture. -->
+<AppInstaller
+    xmlns="http://schemas.microsoft.com/appx/appinstaller/2021"
+    Version="{VERSION}"
+    Uri="https://github.com/jxy-s/hyprv/releases/latest/download/hyprv.appinstaller">
+
+  <MainBundle
+      Name="hyprv"
+      Publisher="{PUBLISHER}"
+      Version="{VERSION}"
+      Uri="https://github.com/jxy-s/hyprv/releases/download/{TAG}/hyprv.msixbundle" />
+
+  <UpdateSettings>
+    <OnLaunch HoursBetweenUpdateChecks="0" />
+    <AutomaticBackgroundTask />
+  </UpdateSettings>
+
+</AppInstaller>
