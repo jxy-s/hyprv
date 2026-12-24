@@ -1,4 +1,4 @@
-//! Wire contract with `hyprv-rdphost.exe`; the layout is defined by `src/shared/RdpIpc.h`.
+//! The wire contract between hyprv and `hyprv-rdphost.exe`. Both sides use this module.
 //!
 //! A frame is an 8-byte header followed by a packed little-endian struct and, for some
 //! messages, trailing UTF-8.
@@ -598,8 +598,6 @@ fn u16_at(b: &[u8], at: usize) -> u16 {
 mod tests {
     use super::*;
 
-    const HEADER_FILE: &str = include_str!("../../../src/shared/RdpIpc.h");
-
     fn options() -> RdpOptions {
         RdpOptions {
             port: 0x0102,
@@ -612,20 +610,8 @@ mod tests {
         }
     }
 
-    fn header_size_of(name: &str) -> usize {
-        HEADER_FILE
-            .lines()
-            .find_map(|l| {
-                let rest = l.trim().strip_prefix("static_assert(sizeof(")?;
-                let (found, rest) = rest.split_once(')')?;
-                let size = rest.trim().strip_prefix("==")?.split(',').next()?;
-                (found == name).then(|| size.trim().parse().unwrap())
-            })
-            .unwrap_or_else(|| panic!("no static_assert for {name}"))
-    }
-
     #[test]
-    fn command_sizes_match_the_header() {
+    fn command_layout_is_fixed() {
         let o = options();
         let vm = GUID::zeroed();
         let display = DisplaySettings {
@@ -655,25 +641,18 @@ mod tests {
             min_version: 3,
             max_version: 3,
         };
-        assert_eq!(header_size_of("Header"), HEADER_SIZE);
-        for (command, name, kind, tail) in [
-            (hello, "Hello", 1, 0),
-            (connect, "Connect", 2, 0),
-            (connect, "RdpOptions", 2, 0),
-            (local, "ConnectLocalVm", 3, LOCAL_VM_SERVER.len()),
-            (resize, "Resize", 6, 0),
-            (
-                Command::UpdateSessionDisplaySettings(display),
-                "UpdateSessionDisplaySettings",
-                7,
-                0,
-            ),
-            (Command::SetEnhanced(true), "SetEnhanced", 8, 0),
-            (Command::TypeText(""), "TypeText", 10, 0),
+        for (command, kind, size) in [
+            (hello, 1, 4),
+            (connect, 2, 28),
+            (local, 3, 16 + 28 + 9),
+            (resize, 6, 4),
+            (Command::UpdateSessionDisplaySettings(display), 7, 28),
+            (Command::SetEnhanced(true), 8, 4),
+            (Command::TypeText(""), 10, 4),
         ] {
             let frame = command.encode();
-            assert_eq!(frame.len(), HEADER_SIZE + header_size_of(name) + tail);
-            assert_eq!(frame[0], kind, "{name}");
+            assert_eq!(frame[0], kind);
+            assert_eq!(frame.len(), 8 + size, "kind {kind}");
             assert_eq!(u32_at(&frame, 4) as usize, frame.len() - HEADER_SIZE);
         }
         for (command, kind) in [
@@ -686,22 +665,21 @@ mod tests {
     }
 
     #[test]
-    fn message_sizes_match_the_header() {
-        for (name, kind) in [
-            ("HelloAck", 128),
-            ("HwndReady", 129),
-            ("Connected", 131),
-            ("Disconnected", 132),
-            ("EnhancedReady", 133),
-            ("DesktopResized", 134),
-            ("Error", 135),
-            ("LogLine", 137),
+    fn message_layout_is_fixed() {
+        for (kind, size) in [
+            (128, 4),
+            (129, 8),
+            (131, 12),
+            (132, 16),
+            (133, 4),
+            (134, 8),
+            (135, 4),
+            (137, 8),
         ] {
-            let size = header_size_of(name);
             let zeros = vec![0; size + 1];
-            assert!(decode(kind, &zeros[..size]).is_ok(), "{name}");
+            assert!(decode(kind, &zeros[..size]).is_ok(), "{kind}");
             for wrong in [0, size - 1, size + 1] {
-                assert!(decode(kind, &zeros[..wrong]).is_err(), "{name} {wrong}");
+                assert!(decode(kind, &zeros[..wrong]).is_err(), "{kind} {wrong}");
             }
         }
         for kind in [130, 136] {
