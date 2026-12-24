@@ -1191,7 +1191,11 @@ pub fn open_remote(address: &str, window: &Window, cx: &mut App) {
 pub fn leave_welcome(page: EntityId, window: &Window, cx: &mut App) {
     if !app::settings(cx).keep_home_tab_open() {
         in_workspace(window, cx, move |ws, window, cx| {
-            ws.close_tab(page, window, cx)
+            // Still in front: the session is open in another window. Closing the page
+            // could then close this window with it.
+            if ws.position(page) != Some(ws.active) {
+                ws.close_tab(page, window, cx);
+            }
         });
     }
 }
@@ -1214,13 +1218,14 @@ pub fn reapply_vm_options(guid: &str, cx: &mut App) {
 
 /// Reconnects a host's live session after it was edited, possibly to another address.
 pub fn reapply_remote_options(old_address: &str, address: &str, cx: &mut App) {
-    if let Some((_, Tab::Remote(tab))) = find_remote(old_address, cx) {
+    if let Some((entry, Tab::Remote(tab))) = find_remote(old_address, cx) {
         let address = address.to_owned();
         cx.defer(move |cx| {
             tab.update(cx, |tab, cx| {
                 tab.set_address(address, cx);
                 tab.reapply_options(cx);
             });
+            _ = entry.workspace.update(cx, |ws, cx| ws.save_tabs(cx));
         });
     }
 }

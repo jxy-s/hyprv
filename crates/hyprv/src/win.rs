@@ -20,9 +20,10 @@ use windows::Win32::{
         Shell::{DefSubclassProc, SetWindowSubclass},
         WindowsAndMessaging::{
             DefWindowProcW, GA_ROOT, GW_OWNER, GWLP_HWNDPARENT, GetAncestor, GetForegroundWindow,
-            GetWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-            WM_NCACTIVATE, WS_CAPTION, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WindowFromPoint,
+            GetWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, SW_RESTORE,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
+            SetWindowPos, ShowWindow, WM_NCACTIVATE, WS_CAPTION, WS_EX_DLGMODALFRAME, WS_POPUP,
+            WS_SYSMENU, WindowFromPoint,
         },
     },
 };
@@ -123,9 +124,15 @@ pub fn place_window(window: isize, at: Option<(i32, i32)>, w: i32, h: i32) {
     unsafe { _ = SetWindowPos(hwnd(window), None, x, y, w, h, flags) };
 }
 
-/// NEVER call inside an `App` borrow; see [`place_window`].
+/// Also restores a minimized window. NEVER call inside an `App` borrow; see
+/// [`place_window`].
 pub fn activate(window: isize) {
-    unsafe { _ = SetForegroundWindow(hwnd(window)) };
+    unsafe {
+        if IsIconic(hwnd(window)).as_bool() {
+            _ = ShowWindow(hwnd(window), SW_RESTORE);
+        }
+        _ = SetForegroundWindow(hwnd(window));
+    }
 }
 
 /// Makes `window` what `GetActiveWindow` returns. NEVER call inside an `App` borrow.
