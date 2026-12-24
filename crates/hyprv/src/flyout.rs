@@ -24,7 +24,7 @@ use crate::{
     app,
     dialogs::{Confirm, confirm_and_act, prompt},
     menus::{self, IconName, Menu},
-    rail::{ListKey, below_item, group_header},
+    rail::{ListKey, below_item, group_header, push_group},
     sign::Sign,
     theme::{self, BODY},
     ui::{ROW, glyph_label, row, text_tooltip, vm_name},
@@ -207,17 +207,14 @@ impl Flyout {
         body: impl FnOnce(&App) -> Div,
     ) {
         let open = self.open[section as usize];
-        content.push(
-            group_header(section.title(), open, cx)
-                .mt_1()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open[section as usize] ^= true;
-                    cx.notify();
-                }))
-                .into_any_element(),
-        );
+        let header =
+            group_header(section.title(), open, cx).on_click(cx.listener(move |this, _, _, cx| {
+                this.open[section as usize] ^= true;
+                cx.notify();
+            }));
+        let mut elements = Vec::new();
         if open {
-            content.push(
+            elements.push(
                 body(cx)
                     .id(("section", section as usize))
                     .flex_shrink_0()
@@ -228,6 +225,7 @@ impl Flyout {
                     .into_any_element(),
             );
         }
+        push_group(content, header, elements, cx);
     }
 
     fn render_snapshot(
@@ -926,7 +924,7 @@ impl Render for Flyout {
             content.push(
                 div()
                     .flex_shrink_0()
-                    .px_2()
+                    .px_1()
                     .truncate()
                     .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -938,7 +936,7 @@ impl Render for Flyout {
             content.push(
                 div()
                     .flex_shrink_0()
-                    .px_2()
+                    .px_1()
                     .text_color(theme::palette(cx).text_secondary)
                     .child(state)
                     .into_any_element(),
@@ -978,24 +976,21 @@ impl Render for Flyout {
         });
 
         let snapshots_open = self.open[Section::Snapshots as usize];
-        content.push(
-            group_header(Section::Snapshots.title(), snapshots_open, cx)
-                .mt_1()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.open[Section::Snapshots as usize] ^= true;
-                    cx.notify();
-                }))
-                .into_any_element(),
+        let header = group_header(Section::Snapshots.title(), snapshots_open, cx).on_click(
+            cx.listener(|this, _, _, cx| {
+                this.open[Section::Snapshots as usize] ^= true;
+                cx.notify();
+            }),
         );
-        self.first_snapshot = content.len();
+        let mut rows = Vec::with_capacity(self.snapshots.len() + 1);
         if snapshots_open {
             // Not in a body of their own: the arrow keys scroll to children of the panel.
             if let Some(vm) = vm.filter(|_| !self.snapshots.is_empty()) {
                 for item in &self.snapshots {
-                    content.push(self.render_snapshot(&vm.guid, item, cx));
+                    rows.push(self.render_snapshot(&vm.guid, item, cx));
                 }
             } else {
-                content.push(
+                rows.push(
                     div()
                         .flex_shrink_0()
                         .px_2()
@@ -1005,8 +1000,9 @@ impl Render for Flyout {
                         .into_any_element(),
                 );
             }
-            content.push(self.render_take(vm, cx));
+            rows.push(self.render_take(vm, cx));
         }
+        self.first_snapshot = push_group(&mut content, header, rows, cx);
 
         // Tab only stops where the arrow keys do something.
         let can_focus = snapshots_open && !self.snapshots.is_empty();

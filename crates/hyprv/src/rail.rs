@@ -257,9 +257,53 @@ pub fn group_header(title: &'static str, open: bool, cx: &App) -> Stateful<Div> 
         .border_1()
         .border_color(transparent_black())
         .focus_visible(move |d| d.border_color(ring))
+        // Lines the title up with the rows below.
+        .px(px(11.))
         .font_weight(FontWeight::SEMIBOLD)
         .child(div().flex_1().min_w_0().truncate().child(title))
         .child(glyph(if open { '\u{E70E}' } else { '\u{E70D}' }, px(8.)))
+}
+
+/// Adds a boxed group to a side panel. The header and every element of `body` become
+/// children of the panel, in that order, so that it can scroll to each of them. Returns the
+/// child index of the first body element.
+pub fn push_group(
+    content: &mut Vec<AnyElement>,
+    header: Stateful<Div>,
+    body: Vec<AnyElement>,
+    cx: &App,
+) -> usize {
+    let p = *theme::palette(cx);
+    let radius = px(4.);
+    let piece = |fill| {
+        div()
+            .flex_shrink_0()
+            .w_full()
+            .bg(fill)
+            .border_color(p.group_border)
+    };
+    content.push(
+        piece(p.group_header)
+            .mt_1()
+            .border_1()
+            .rounded_t(radius)
+            .when(body.is_empty(), |d| d.rounded_b(radius))
+            .child(header)
+            .into_any_element(),
+    );
+    let first = content.len();
+    let count = body.len();
+    content.extend(body.into_iter().enumerate().map(|(i, element)| {
+        piece(p.group)
+            .px_1()
+            .border_l_1()
+            .border_r_1()
+            .when(i == 0, |d| d.pt_1())
+            .when(i + 1 == count, |d| d.pb_1().border_b_1().rounded_b(radius))
+            .child(element)
+            .into_any_element()
+    }));
+    first
 }
 
 impl Render for Rail {
@@ -269,17 +313,17 @@ impl Render for Rail {
         entries.clear();
         let mut content = Vec::with_capacity(vms.len() + self.hosts.len() + 3);
 
-        content.push(
-            group_header("Virtual Machines", self.vms_open, cx)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.vms_open = !this.vms_open;
-                    cx.notify();
-                }))
-                .into_any_element(),
-        );
+        let header = group_header("Virtual Machines", self.vms_open, cx).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.vms_open = !this.vms_open;
+                cx.notify();
+            },
+        ));
+        let mut rows = Vec::with_capacity(vms.len() + 1);
+        let first = content.len() + 1;
         if self.vms_open {
             if !self.notice.is_empty() {
-                content.push(
+                rows.push(
                     div()
                         .px_2()
                         .py_1()
@@ -290,8 +334,8 @@ impl Render for Rail {
             }
             for vm in vms.iter() {
                 let entry = Entry::Vm(vm.guid.clone().into());
-                entries.push((entry.clone(), content.len()));
-                content.push(self.render_entry(
+                entries.push((entry.clone(), first + rows.len()));
+                rows.push(self.render_entry(
                     entry,
                     vm_dot(vm, cx),
                     vm_label(vm),
@@ -301,16 +345,17 @@ impl Render for Rail {
             }
         }
 
+        push_group(&mut content, header, rows, cx);
+
         if !self.hosts.is_empty() {
-            content.push(
-                group_header("Remote Hosts", self.hosts_open, cx)
-                    .mt_1()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.hosts_open = !this.hosts_open;
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            );
+            let header = group_header("Remote Hosts", self.hosts_open, cx).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.hosts_open = !this.hosts_open;
+                    cx.notify();
+                },
+            ));
+            let mut rows = Vec::with_capacity(self.hosts.len());
+            let first = content.len() + 1;
             if self.hosts_open {
                 for host in &self.hosts {
                     let address = SharedString::from(host.address.clone());
@@ -320,8 +365,8 @@ impl Render for Rail {
                         host.name.clone().into()
                     };
                     let entry = Entry::Host(address.clone());
-                    entries.push((entry.clone(), content.len()));
-                    content.push(self.render_entry(
+                    entries.push((entry.clone(), first + rows.len()));
+                    rows.push(self.render_entry(
                         entry,
                         glyph(icons::REMOTE, px(11.)).into_any_element(),
                         name,
@@ -330,6 +375,7 @@ impl Render for Rail {
                     ));
                 }
             }
+            push_group(&mut content, header, rows, cx);
         }
         self.entries = entries;
 
