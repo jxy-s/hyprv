@@ -157,6 +157,7 @@ fn open_over<V: Render>(
                 }
                 cx.global_mut::<Modals>().open.push(modal);
                 theme::apply_to_window(window, cx);
+                win::hide_title_icon(modal.hwnd);
                 window.on_window_should_close(cx, |window, cx| {
                     let id = window.window_handle().window_id();
                     let allowed = !is_busy(id, cx);

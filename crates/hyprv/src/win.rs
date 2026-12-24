@@ -21,6 +21,9 @@ use windows::Win32::{
         GetCurrentProcessId, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     },
     UI::{
+        Controls::{
+            SetWindowThemeAttribute, WTA_NONCLIENT, WTA_OPTIONS, WTNCA_NODRAWICON, WTNCA_NOSYSMENU,
+        },
         HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
         Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetActiveWindow},
         Shell::{DefSubclassProc, SetWindowSubclass},
@@ -196,6 +199,23 @@ pub fn set_frame_colors(window: isize, caption: Option<(COLORREF, COLORREF)>, bo
         set(DWMWA_TEXT_COLOR, text);
     }
     set(DWMWA_BORDER_COLOR, border);
+}
+
+/// Takes the icon, and the menu behind it, out of a title bar.
+pub fn hide_title_icon(window: isize) {
+    let hidden = WTNCA_NODRAWICON | WTNCA_NOSYSMENU;
+    let options = WTA_OPTIONS {
+        dwFlags: hidden,
+        dwMask: hidden,
+    };
+    unsafe {
+        _ = SetWindowThemeAttribute(
+            hwnd(window),
+            WTA_NONCLIENT,
+            (&raw const options).cast(),
+            size_of_val(&options) as u32,
+        );
+    }
 }
 
 /// Rounds a borderless window and gives it a border, like a framed one. Returns false on
