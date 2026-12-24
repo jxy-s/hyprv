@@ -248,8 +248,7 @@ fn colors(
             divider: c(0xFFFFFF15),
             group_header: c(0xFFFFFF0D),
             group: c(0xFFFFFF08),
-            // A dark line would vanish on black.
-            group_border: c(if black { 0xFFFFFF15 } else { 0x00000033 }),
+            group_border: c(0x00000033),
             critical: c(0xFF99A4FF),
             caution: c(0xFCB932FF),
             running: c(0x4CC266FF),
