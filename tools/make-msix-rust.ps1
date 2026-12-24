@@ -5,9 +5,8 @@
 
 .DESCRIPTION
     Writes dist/rust/hyprv.msixbundle and dist/rust/hyprv.appinstaller:
-      1. Builds hyprv.exe with cargo and hyprv-rdphost.exe through hyprv.slnx for each
-         architecture. Both link the CRT statically, so the package depends on no
-         framework package.
+      1. Builds hyprv.exe and hyprv-rdphost.exe with cargo for each architecture. Both
+         link the CRT statically, so the package depends on no framework package.
       2. Packs one .msix per architecture and bundles them.
       3. Signs the bundle with Azure Trusted Signing. That covers the packages inside.
       4. Writes the .appinstaller and prints the publish command. Publishes nothing.
@@ -16,7 +15,7 @@
     It feeds cargo, both EXEs' file properties, the package and the .appinstaller.
 
     PREREQS:
-      * Visual Studio 2026 (v145 toolset) with the ARM64 build tools and the Windows SDK.
+      * Visual Studio with the C++ x64 and ARM64 build tools, and the Windows SDK.
       * rustup target add aarch64-pc-windows-msvc
       * To sign: `az login` with the "Trusted Signing Certificate Profile Signer" role on
         the signing account. The signing client auto-downloads to dist/.tools.
@@ -42,12 +41,11 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $RepoRoot  = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$VsPath    = 'C:\Program Files\Microsoft Visual Studio\18\Community'
 $Dist      = Join-Path $RepoRoot 'dist\rust'
 $Packaging = Join-Path $RepoRoot 'packaging'
 $Arches    = @(
-    @{ Platform = 'x64';   Name = 'x64';   Triple = 'x86_64-pc-windows-msvc' }
-    @{ Platform = 'ARM64'; Name = 'arm64'; Triple = 'aarch64-pc-windows-msvc' }
+    @{ Name = 'x64';   Triple = 'x86_64-pc-windows-msvc' }
+    @{ Name = 'arm64'; Triple = 'aarch64-pc-windows-msvc' }
 )
 
 function Step($m) { Write-Host "==> $m" -ForegroundColor Cyan }
@@ -100,39 +98,15 @@ $obj = New-Item -ItemType Directory -Force (Join-Path $Dist 'obj') | Select-Obje
 $packages = New-Item -ItemType Directory -Force (Join-Path $obj 'packages') | Select-Object -ExpandProperty FullName
 
 # ---- 1. Build ----
-# Before the DevShell, whose x64 LIB and PATH would leak into the ARM64 link.
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot 'target' }
 foreach ($a in $Arches) {
-    Step "Building hyprv.exe ($($a.Name)) ..."
+    Step "Building $($a.Name) ..."
     $flags = "CARGO_TARGET_$($a.Triple.ToUpper().Replace('-', '_'))_RUSTFLAGS"
     Set-Item "env:$flags" '-C target-feature=+crt-static'
     try {
-        & cargo build --release -p hyprv --target $a.Triple
+        & cargo build --release -p hyprv -p hyprv-rdphost --target $a.Triple
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed for $($a.Name) (exit $LASTEXITCODE)" }
     } finally { Remove-Item "env:$flags" }
-}
-
-Step 'Entering VS 2026 DevShell ...'
-# Its probe prints an error when vswhere is not on PATH.
-$vsInstaller = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer'
-if ((Test-Path $vsInstaller) -and ($env:PATH -notlike "*$vsInstaller*")) { $env:PATH = "$vsInstaller;$env:PATH" }
-Import-Module (Join-Path $VsPath 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
-Enter-VsDevShell -VsInstallPath $VsPath -SkipAutomaticLocation `
-    -DevCmdArguments '-arch=x64 -host_arch=x64 -no_logo' *>$null
-Set-Location $RepoRoot
-
-$rc = Get-Content (Join-Path $RepoRoot 'src\rdphost\hyprv-rdphost.rc') -Raw
-$rc = $rc -replace '((?:FILE|PRODUCT)VERSION\s+)[\d,]+', "`${1}$($version.Replace('.', ','))"
-$rc = $rc -replace '(VALUE\s+"(?:File|Product)Version",\s*")[\d.]+', "`${1}$version"
-$rdphostRc = Join-Path $obj 'hyprv-rdphost.rc'
-[System.IO.File]::WriteAllText($rdphostRc, $rc)
-foreach ($a in $Arches) {
-    Step "Building hyprv-rdphost.exe ($($a.Name)) ..."
-    Invoke-Quiet 'msbuild' 'msbuild' @(
-        'hyprv.slnx', '-t:hyprv-rdphost', '-p:Configuration=Release', "-p:Platform=$($a.Platform)",
-        "-p:OutDir=$obj\rdphost-$($a.Name)\", "-p:IntDir=$obj\rdphost-$($a.Name)\obj\",
-        "-p:ForceImportAfterCppTargets=$Packaging\rdphost.targets", "-p:RdphostResource=$rdphostRc",
-        '-v:minimal', '-nologo')
 }
 
 # ---- 2. Pack and bundle ----
@@ -145,7 +119,7 @@ foreach ($a in $Arches) {
     Invoke-Quiet 'makepri' "$sdkBin\makepri.exe" @(
         'new', '/pr', $stage, '/cf', "$Packaging\priconfig.xml", '/mn', "$stage\AppxManifest.xml",
         '/of', "$stage\resources.pri", '/o')
-    Copy-Item "$target\$($a.Triple)\release\hyprv.exe", "$obj\rdphost-$($a.Name)\hyprv-rdphost.exe" $stage
+    Copy-Item "$target\$($a.Triple)\release\hyprv.exe", "$target\$($a.Triple)\release\hyprv-rdphost.exe" $stage
     Invoke-Quiet 'makeappx pack' "$sdkBin\makeappx.exe" @(
         'pack', '/d', $stage, '/p', "$packages\hyprv-$($a.Name).msix", '/o')
 }
