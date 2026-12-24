@@ -351,8 +351,8 @@ fn disks_gen1() {
     disks(&vm, &vm.controllers()[0]);
 }
 
-/// SCSI disks come and go while a VM runs; IDE ones do not.
-fn hot_disks(vm: &TestVm) {
+/// SCSI drives come and go while a VM runs; IDE ones do not.
+fn hot_drives(vm: &TestVm) {
     let controllers = vm.controllers();
     let scsi = match controllers.iter().find(|c| c.label.starts_with("SCSI")) {
         Some(c) => c.controller_ref.clone(),
@@ -364,6 +364,8 @@ fn hot_disks(vm: &TestVm) {
         }
     };
     powershell(&format!("Start-VM -Name '{}'", vm.name)).unwrap();
+
+    dvd(vm, Some(&scsi), None);
 
     let path = vm.file("hot.vhdx");
     MANAGER
@@ -395,14 +397,14 @@ fn hot_disks(vm: &TestVm) {
 
 #[test]
 #[ignore = "creates a VM"]
-fn hot_disks_gen2() {
-    hot_disks(&TestVm::new("hot2", 2));
+fn hot_drives_gen2() {
+    hot_drives(&TestVm::new("hot2", 2));
 }
 
 #[test]
 #[ignore = "creates a VM"]
-fn hot_disks_gen1() {
-    hot_disks(&TestVm::new("hot1", 1));
+fn hot_drives_gen1() {
+    hot_drives(&TestVm::new("hot1", 1));
 }
 
 fn serial_ports(vm: &TestVm) {
