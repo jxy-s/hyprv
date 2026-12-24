@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/hyprv-core", "crates/hyprv"]
+members = ["crates/hyprv-core", "crates/hyprv", "crates/hyprv-rdphost"]
 exclude = ["spike/gpui"]
 
 [workspace.package]
