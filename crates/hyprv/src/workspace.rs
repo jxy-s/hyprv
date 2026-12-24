@@ -457,6 +457,10 @@ impl Workspace {
         let mark = |at: usize| self.drop_at == Some(at) && cx.has_active_drag();
         h_flex()
             .id(("tab", id.as_u64()))
+            .role(Role::Tab)
+            .aria_label(title.clone())
+            .aria_selected(active)
+            .tooltip(text_tooltip(title.clone()))
             .group(group.clone())
             .occlude()
             .relative()
@@ -574,11 +578,11 @@ impl Workspace {
             .collect();
         let debugger = app::settings(cx).debugger_enabled().then(|| {
             let vm = self.debugger_vm(cx);
-            let button = bar_button("debugger", icons::DEBUG, cx);
+            let button = bar_button("debugger", "Launch debugger", icons::DEBUG, cx);
             match vm {
-                Some(guid) => button
-                    .tooltip(text_tooltip("Launch debugger"))
-                    .on_click(move |_, window, cx| menus::launch_debugger(&guid, window, cx)),
+                Some(guid) => {
+                    button.on_click(move |_, window, cx| menus::launch_debugger(&guid, window, cx))
+                }
                 None => button.opacity(0.4),
             }
         });
@@ -587,8 +591,7 @@ impl Workspace {
             .w_full()
             .flex_shrink_0()
             .child(
-                bar_button("rail", icons::MENU, cx)
-                    .tooltip(text_tooltip("Toggle VM rail"))
+                bar_button("rail", "Toggle VM rail", icons::MENU, cx)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle(Side::Rail, cx))),
             )
             .child(
@@ -601,9 +604,8 @@ impl Workspace {
                     .children(tabs),
             )
             .child(
-                bar_button("add", icons::ADD, cx)
+                bar_button("add", "New tab", icons::ADD, cx)
                     .w(px(32.))
-                    .tooltip(text_tooltip("New tab"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_welcome(window, cx))),
             )
             .child(
@@ -615,13 +617,11 @@ impl Workspace {
             )
             .children(debugger)
             .child(
-                bar_button("info", icons::INFO, cx)
-                    .tooltip(text_tooltip("Toggle info panel"))
+                bar_button("info", "Toggle info panel", icons::INFO, cx)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle(Side::Flyout, cx))),
             )
             .child(
-                bar_button("settings", icons::SETTINGS, cx)
-                    .tooltip(text_tooltip("Settings"))
+                bar_button("settings", "Settings", icons::SETTINGS, cx)
                     .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
             )
             .child(caption_button(
@@ -704,10 +704,18 @@ fn panel<V: Render>(view: &Entity<V>) -> impl IntoElement + use<V> {
     view.clone().cached(StyleRefinement::default().size_full())
 }
 
-fn bar_button(id: &'static str, icon: char, cx: &App) -> Stateful<Div> {
+fn bar_button(id: &'static str, label: &'static str, icon: char, cx: &App) -> Stateful<Div> {
     let p = *theme::palette(cx);
+    let ring = cx.theme().ring;
     div()
         .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .tooltip(text_tooltip(label))
+        .tab_index(0)
+        .border_1()
+        .border_color(transparent_black())
+        .focus_visible(move |d| d.border_color(ring))
         .occlude()
         .flex()
         .flex_shrink_0()
