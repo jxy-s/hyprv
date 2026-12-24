@@ -7,14 +7,15 @@ paths:
 
 # crates/ — the Rust + GPUI app
 
-`hyprv.exe` in Rust. It talks to the same C++ `hyprv-rdphost.exe` over the same wire contract (`src/shared/RdpIpc.h`) and shares `settings.json` with the C++ app in `src/app`.
+`hyprv.exe` and `hyprv-rdphost.exe` in Rust. They speak the same wire contract as the C++ pair (`src/shared/RdpIpc.h`), so either app works with either host. The app shares `settings.json` with the C++ app in `src/app`.
 
 ## Layout
 
 | Crate | Owns |
 |---|---|
-| `crates/hyprv-core` | No UI. `wmi.rs`, `vm/` (poller and every VM operation), `settings.rs`, `log.rs`, `ipc.rs`, `rdp.rs` |
+| `crates/hyprv-core` | No UI. `wmi.rs`, `vm/` (poller and every VM operation), `settings.rs`, `log.rs`, `ipc.rs`, `pipe.rs`, `rdp.rs` |
 | `crates/hyprv` | Windows, tabs, pages, dialogs, theme |
+| `crates/hyprv-rdphost` | The per-session process around the Remote Desktop control. `mstsc.rs` calls the control through vtable slots, and its test checks them against the installed control |
 
 Every module starts with a `//!` line saying what it is for. Start there.
 
@@ -34,14 +35,14 @@ Every module starts with a `//!` line saying what it is for. Start there.
 ## Build, run, test
 
 ```powershell
-cargo build -p hyprv
+cargo build                            # both programs
 cargo clippy --workspace --all-targets
 cargo test --workspace                 # offline
-target\debug\hyprv.exe --data-dir <temp dir> --rdphost bin\x64\Debug\hyprv-rdphost.exe
+target\debug\hyprv.exe --data-dir <temp dir>
 ```
 
 - **Always pass `--data-dir` when testing.** Without it the app uses the real settings and reconnects the saved tabs.
-- The rdphost comes from the C++ build (`build` skill). Without `--rdphost` it is looked up next to `hyprv.exe`.
+- `hyprv.exe` starts the rdphost next to it. `--rdphost <path>` picks another one, for example the C++ build.
 - Live Hyper-V tests are ignored by default: `cargo test -p hyprv-core --test ops -- --ignored --test-threads=1` (about 4 minutes) and `--test devices`. They create and delete their own `hyprv-port-*` VMs. Keep them single-threaded, because Hyper-V's WMI provider drops out under parallel load.
 
 ## Release

@@ -11,7 +11,7 @@ A Hyper-V VM client for Windows. C++/WinRT + WinUI 3. From-scratch rewrite of th
 
 ## Two implementations of the app
 
-`hyprv.exe` exists twice: the C++/WinUI 3 app in `src/app/`, and its Rust + GPUI port in `crates/` with packaging in `packaging/`. Both use the C++ `hyprv-rdphost.exe`, the same IPC contract and the same `settings.json`. Rules for the Rust app: `.claude/rules/rust.md`. Everything below about WinUI, XAML and coroutines applies to the C++ app only; the Hyper-V, WMI and mstscax gotchas apply to both.
+`hyprv.exe` exists twice: the C++/WinUI 3 app in `src/app/`, and its Rust + GPUI port in `crates/` with packaging in `packaging/`. So does `hyprv-rdphost.exe`: C++ in `src/rdphost/`, Rust in `crates/hyprv-rdphost/`. All of them share the IPC contract and `settings.json`. Rules for the Rust app: `.claude/rules/rust.md`. Everything below about WinUI, XAML and coroutines applies to the C++ app only; the Hyper-V, WMI and mstscax gotchas apply to both.
 
 ## Repository layout
 

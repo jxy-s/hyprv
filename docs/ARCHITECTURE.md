@@ -4,7 +4,7 @@ This document is a deeper walkthrough than `CLAUDE.md`. Read CLAUDE.md first for
 
 ## The Rust app
 
-`crates/` holds a port of `hyprv.exe` to Rust + GPUI. The process model is the same: one `hyprv-rdphost.exe` per session, over the IPC in `docs/IPC.md`. The rest of this document describes the C++ app; the counterparts are:
+`crates/` holds a port of `hyprv.exe` and `hyprv-rdphost.exe` to Rust, with GPUI for the UI. The process model is the same: one `hyprv-rdphost.exe` per session, over the IPC in `docs/IPC.md`. The rest of this document describes the C++ app; the counterparts are:
 
 | C++ | Rust |
 |---|---|

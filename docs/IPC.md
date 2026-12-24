@@ -115,6 +115,7 @@ The parent (`VmTabPage`) does NOT surface every fatal drop — it gates on wheth
 5. On the child side:
    - If P2C: add a dispatch case in `src/rdphost/main.cpp` `DispatchIpcMessage`. Route into `RdpHost::OnX(...)`.
    - If C2P: send via `IpcClient::Send(C2P::X, ...)` from wherever the trigger lives (DISPID handler, periodic timer, etc.).
-6. Build both targets — the `static_assert` is your guard against forgetting half the change.
+6. Mirror it in `crates/hyprv-core/src/ipc.rs`, which has both ends for the Rust programs.
+7. Build both targets — the `static_assert` is your guard against forgetting half the change.
 
 Treat `src/shared/RdpIpc.h` changes as a wire-protocol bump. They need to land atomically — both `hyprv.exe` and `hyprv-rdphost.exe` are rebuilt together from the same source.
