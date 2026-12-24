@@ -364,7 +364,7 @@ fn snapshot_menu(guid: &str, path: &str, cx: &App) -> Menu {
         }
     };
 
-    Menu::new(cx)
+    Menu::new()
         .item("Apply", IconName::Undo, idle, {
             let (guid, path) = ids();
             let confirm = Confirm {
@@ -446,7 +446,7 @@ fn value(id: impl Into<ElementId>, text: impl Into<SharedString>, style: Style) 
                     } else {
                         text.to_string()
                     };
-                    Menu::new(cx)
+                    Menu::new()
                         .item("Copy", IconName::Copy, true, move |_, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copied))
                         })

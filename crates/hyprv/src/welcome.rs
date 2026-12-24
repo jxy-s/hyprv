@@ -367,7 +367,7 @@ impl Welcome {
                 MouseButton::Right,
                 move |event: &MouseUpEvent, window: &mut Window, cx: &mut App| {
                     let menu = if remote {
-                        menus::remote_menu(&menu_key, cx)
+                        menus::remote_menu(&menu_key)
                     } else {
                         menus::vm_menu(&menu_key, cx)
                     };
@@ -622,7 +622,7 @@ impl Welcome {
         .on_mouse_up(
             MouseButton::Right,
             move |event: &MouseUpEvent, window: &mut Window, cx: &mut App| {
-                menus::remote_menu(&right_clicked, cx).show(event.position, window, cx)
+                menus::remote_menu(&right_clicked).show(event.position, window, cx)
             },
         )
         .into_any_element()

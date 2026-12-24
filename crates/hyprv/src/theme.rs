@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 
 use gpui_kit::{
     App, Global, Hsla, Window, WindowAppearance, WindowBackgroundAppearance,
-    component::{Theme, ThemeMode},
+    component::{ActiveTheme as _, Theme, ThemeMode},
     px, rgb, rgba,
 };
 use hyprv_core::settings::{Appearance, Backdrop, Theme as Choice};
@@ -25,7 +25,7 @@ use windows::{
     },
 };
 
-use crate::{app, win};
+use crate::{app, paint, win};
 
 /// Sets every rem-based component metric; body text is [`BODY`].
 const REM: gpui_kit::Pixels = px(14.);
@@ -146,7 +146,7 @@ fn supports_backdrop() -> bool {
     *SUPPORTED
 }
 
-/// Backdrop and frame colors of a workspace window.
+/// Backdrop of a workspace window, title bar of a dialog, and the frame of both.
 pub fn apply_to_window(window: &Window, cx: &App) {
     let hwnd = win::hwnd_of(window);
     let is_workspace = cx
@@ -163,7 +163,14 @@ pub fn apply_to_window(window: &Window, cx: &App) {
         Some(_) => WindowBackgroundAppearance::MicaBackdrop,
         None => WindowBackgroundAppearance::Opaque,
     });
-    let dark = palette(cx).dark;
+    let palette = palette(cx);
+    let dark = palette.dark;
+    if !is_workspace {
+        let background = palette.dialog;
+        let color = |c| paint::on(c, background);
+        let caption = (color(background), color(cx.theme().foreground));
+        win::set_frame_colors(hwnd, Some(caption), color(palette.selected));
+    }
     let set = move || {
         let hwnd = HWND(hwnd as *mut _);
         let dark = windows::core::BOOL::from(dark);

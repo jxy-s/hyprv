@@ -196,7 +196,6 @@ pub fn run(args: Args) -> Result<()> {
                 settings_feed,
             });
             theme::init(cx);
-            menus::init(cx);
             dialogs::init(cx);
             workspace::init(cx);
             workspace::open_primary(cx);

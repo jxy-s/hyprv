@@ -1,7 +1,10 @@
 //! A window: title bar with tabs, the side panels, and the active tab's content. The
 //! free functions are how the rest of the program opens things.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::RefCell,
+    rc::{Rc, Weak},
+};
 
 use anyhow::{Context as _, Result};
 use gpui_kit::{
@@ -18,6 +21,7 @@ use crate::{
     app::{self, Shell, WindowEntry},
     app_settings::AppSettings,
     dialogs,
+    drag_ghost::Ghost,
     flyout::Flyout,
     menus,
     new_vm::NewVm,
@@ -53,6 +57,14 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-shift-tab", PreviousTab, Some(CONTEXT)),
         KeyBinding::new("ctrl-f4", CloseTab, Some(CONTEXT)),
     ]);
+    // GPUI has no key that cancels a drag.
+    cx.intercept_keystrokes(|event, window, cx| {
+        if event.keystroke.key == "escape" && cx.has_active_drag() {
+            cx.stop_active_drag(window);
+            cx.stop_propagation();
+        }
+    })
+    .detach();
     cx.on_window_closed(|cx, id| {
         cx.global_mut::<Shell>()
             .windows
@@ -64,20 +76,14 @@ pub fn init(cx: &mut App) {
 /// The tab being dragged. GPUI keeps a drag inside its window, so that window decides on
 /// release where the tab goes.
 #[derive(Default)]
-struct DraggedTab(Option<EntityId>);
+struct DraggedTab(Option<EntityId>, Weak<Ghost>);
 impl Global for DraggedTab {}
 
-struct DragGhost(SharedString);
-impl Render for DragGhost {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_3()
-            .py_1()
-            .text_size(BODY)
-            .bg(theme::palette(cx).dialog)
-            .border_1()
-            .border_color(theme::palette(cx).divider)
-            .child(self.0.clone())
+/// What GPUI drags. It draws nothing, and takes the ghost with it when the drag ends.
+struct DragView(#[expect(dead_code)] Option<Rc<Ghost>>);
+impl Render for DragView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
     }
 }
 
@@ -436,6 +442,14 @@ impl Workspace {
         }
     }
 
+    fn move_ghost(&self, position: Point<Pixels>, scale: f32, cx: &App) {
+        let ghost = cx.try_global::<DraggedTab>().and_then(|d| d.1.upgrade());
+        if let Some(ghost) = ghost {
+            let (x, y) = to_screen(self.hwnd, position, scale);
+            ghost.follow(x, y);
+        }
+    }
+
     fn reorder(&mut self, from: usize, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
         let to = if slot > from { slot - 1 } else { slot };
         let tab = self.tabs.remove(from);
@@ -453,7 +467,7 @@ impl Workspace {
         let title = tab.title(cx);
         let active = index == self.active;
         let group = SharedString::from(format!("tab-{id}"));
-        let ghost = title.clone();
+        let (ghost_title, icon) = (title.clone(), tab.icon());
         let mark = |at: usize| self.drop_at == Some(at) && cx.has_active_drag();
         h_flex()
             .id(("tab", id.as_u64()))
@@ -535,7 +549,7 @@ impl Workspace {
                 cx.listener(move |this, event: &MouseUpEvent, window, cx| {
                     let menu = this.position(id).and_then(|i| match &this.tabs[i] {
                         Tab::Vm(tab) => Some(menus::vm_menu(tab.read(cx).guid(), cx)),
-                        Tab::Remote(tab) => Some(menus::remote_menu(tab.read(cx).address(), cx)),
+                        Tab::Remote(tab) => Some(menus::remote_menu(tab.read(cx).address())),
                         Tab::Welcome(_) | Tab::Settings(_) => None,
                     });
                     if let Some(menu) = menu {
@@ -544,8 +558,10 @@ impl Workspace {
                 }),
             )
             .on_drag((), move |_, _, _, cx| {
-                cx.set_global(DraggedTab(Some(id)));
-                cx.new(|_| DragGhost(ghost.clone()))
+                let ghost = Ghost::new(&ghost_title, icon, cx).map(Rc::new);
+                let follower = ghost.as_ref().map(Rc::downgrade).unwrap_or_default();
+                cx.set_global(DraggedTab(Some(id), follower));
+                cx.new(|_| DragView(ghost))
             })
     }
 
@@ -695,6 +711,11 @@ impl Workspace {
     }
 }
 
+fn to_screen(hwnd: isize, position: Point<Pixels>, scale: f32) -> (i32, i32) {
+    let physical = |p: Pixels| (f32::from(p) * scale).round() as i32;
+    win::client_to_screen(hwnd, physical(position.x), physical(position.y))
+}
+
 fn clamp(width: f32, (min, max): (f32, f32)) -> f32 {
     width.clamp(min, max)
 }
@@ -772,13 +793,14 @@ impl Render for Workspace {
             },
             move |_, _, window, _| {
                 let moved = this.clone();
-                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
                         let dragging = cx.has_active_drag();
                         moved.update(cx, |this, cx| {
                             this.drag_splitter(event.position.x, cx);
                             if dragging {
                                 this.drag_over(event.position, cx);
+                                this.move_ghost(event.position, window.scale_factor(), cx);
                             }
                         });
                     }
@@ -872,14 +894,13 @@ fn drop_tab(position: Point<Pixels>, window: &mut Window, cx: &mut App) {
     let Some(tab) = cx.default_global::<DraggedTab>().0.take() else {
         return;
     };
-    // Escape ends a drag without a drop.
+    // Escape ended the drag.
     if !cx.has_active_drag() {
         return;
     }
     let source_hwnd = win::hwnd_of(window);
     let scale = window.scale_factor();
-    let physical = |p: Pixels| (f32::from(p) * scale).round() as i32;
-    let (x, y) = win::client_to_screen(source_hwnd, physical(position.x), physical(position.y));
+    let (x, y) = to_screen(source_hwnd, position, scale);
     let under = win::root_at(x, y);
     let in_strip = |hwnd: isize| {
         let (left, top) = win::client_to_screen(hwnd, 0, 0);
@@ -923,8 +944,7 @@ fn drop_tab(position: Point<Pixels>, window: &mut Window, cx: &mut App) {
         // A window of its own would only recreate the window it is alone in.
         None if lone => {}
         None => {
-            let size = win::window_rect(source_hwnd);
-            tear_out(drop, (x, y), size, cx);
+            tear_out(drop, (x, y), torn_size(source_hwnd), scale, cx);
         }
     }
 }
@@ -946,12 +966,27 @@ fn bring_forward(window: &WindowEntry, cx: &mut AsyncApp) {
     _ = window.workspace.update(cx, |ws, cx| ws.focus_session(cx));
 }
 
-fn tear_out(drop: Drop, at: (i32, i32), size: Option<Rect>, cx: &mut App) {
-    let opened = open_window(false, None, cx);
+/// The size of the window a tab is torn from, unless that one fills its screen.
+fn torn_size(source: isize) -> (i32, i32) {
+    let (w, h) = win::window_rect(source).map_or((1000, 700), |r| (r.w, r.h));
+    match win::work_area(source) {
+        Some(area) if w >= area.w && h >= area.h => (area.w * 2 / 3, area.h * 2 / 3),
+        _ => (w, h),
+    }
+}
+
+fn tear_out(drop: Drop, at: (i32, i32), (w, h): (i32, i32), scale: f32, cx: &mut App) {
+    // Without bounds GPUI copies the active window's state, maximized included, and
+    // placing a maximized window leaves it with the square frame of one.
+    let logical = |v: i32| px(v as f32 / scale);
+    let bounds = Bounds::new(
+        point(logical(at.0), logical(at.1)),
+        size(logical(w), logical(h)),
+    );
+    let opened = open_window(false, Some(bounds), cx);
     cx.spawn(async move |cx| {
         let moved: Result<()> = async {
             let to = opened.await?;
-            let (w, h) = size.map_or((1000, 700), |r| (r.w, r.h));
             win::place_window(to.hwnd, Some(at), w, h);
             adopt(drop, &to, None, cx)?;
             // Last: closing or refocusing the source would come out on top otherwise.

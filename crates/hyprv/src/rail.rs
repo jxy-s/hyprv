@@ -48,7 +48,7 @@ impl Entry {
     fn menu(&self, cx: &App) -> menus::Menu {
         match self {
             Self::Vm(guid) => menus::vm_menu(guid, cx),
-            Self::Host(address) => menus::remote_menu(address, cx),
+            Self::Host(address) => menus::remote_menu(address),
         }
     }
 }

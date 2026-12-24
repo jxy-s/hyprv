@@ -6,10 +6,16 @@ use gpui_kit::{App, Window};
 use hyprv_core::rdp::Rect;
 use raw_window_handle::RawWindowHandle;
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    Graphics::Gdi::{
-        ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
-        MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+    Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::{
+        Dwm::{
+            DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+        },
+        Gdi::{
+            ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+            MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+        },
     },
     System::Threading::{
         GetCurrentProcessId, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
@@ -172,6 +178,39 @@ pub fn app_is_foreground() -> bool {
         return false;
     }
     ours(front) || unsafe { GetWindow(front, GW_OWNER) }.is_ok_and(ours)
+}
+
+/// Colors a window's border and, given its background and text color, its title bar.
+/// Windows 10 keeps its own colors.
+pub fn set_frame_colors(window: isize, caption: Option<(COLORREF, COLORREF)>, border: COLORREF) {
+    let set = |attribute, color: COLORREF| unsafe {
+        _ = DwmSetWindowAttribute(
+            hwnd(window),
+            attribute,
+            (&raw const color).cast(),
+            size_of_val(&color) as u32,
+        );
+    };
+    if let Some((background, text)) = caption {
+        set(DWMWA_CAPTION_COLOR, background);
+        set(DWMWA_TEXT_COLOR, text);
+    }
+    set(DWMWA_BORDER_COLOR, border);
+}
+
+/// Rounds a borderless window and gives it a border, like a framed one. Returns false on
+/// Windows 10, which has neither.
+pub fn round_corners(window: isize) -> bool {
+    let corners = DWMWCP_ROUND;
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd(window),
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corners).cast(),
+            size_of_val(&corners) as u32,
+        )
+    }
+    .is_ok()
 }
 
 /// Keeps the Mica or Acrylic backdrop while another window, such as a guest, is

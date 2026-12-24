@@ -3,10 +3,13 @@
 mod app;
 mod app_settings;
 mod dialogs;
+mod drag_ghost;
 mod flyout;
 mod menus;
 mod new_vm;
+mod paint;
 mod pickers;
+mod popup_menu;
 mod rail;
 mod remote_host_dialog;
 mod remote_tab;

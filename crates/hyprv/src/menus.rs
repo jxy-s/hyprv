@@ -1,12 +1,8 @@
-//! Context menus, drawn by Windows so they stack above the guest. Build a menu when it
-//! opens: its items reflect the VM at that moment.
+//! Context menus. Build a menu when it opens: its items reflect the VM at that moment.
 
 use std::{borrow::Cow, os::windows::ffi::OsStrExt as _};
 
-use gpui_kit::{
-    component::{Icon, native_menu::NativeMenu},
-    *,
-};
+use gpui_kit::{component::ActiveTheme as _, *};
 use hyprv_core::model::{VirtualMachine, VmStateChange};
 use windows::Win32::{
     Foundation::CloseHandle,
@@ -22,8 +18,10 @@ pub use gpui_kit::assets::IconName;
 use crate::{
     app,
     dialogs::{Confirm, confirm_and_act},
+    popup_menu::{self, Colors, Row},
+    theme,
     ui::vm_name,
-    workspace,
+    win, workspace,
 };
 
 mod embedded {
@@ -32,7 +30,7 @@ mod embedded {
     gpui_kit_assets::icon_assets!(
         pub MenuIcons,
         [
-            Bug, Camera, ClipboardPaste, Undo, Keyboard, MonitorUp, Pause, Pencil, Play, Plug,
+            Bug, Camera, Check, ClipboardPaste, Undo, Keyboard, MonitorUp, Pause, Pencil, Play, Plug,
             Power, RotateCcw, RotateCw, Save, Settings, Trash, ZapOff
         ]
     );
@@ -58,121 +56,90 @@ impl AssetSource for Assets {
 
 type Handler = Box<dyn FnOnce(&mut Window, &mut App)>;
 
-/// The handlers of the menu that was opened last. Menus are modal, so there is one.
-#[derive(Default)]
-struct Pending {
-    menu: usize,
-    window: Option<AnyWindowHandle>,
-    handlers: Vec<Option<Handler>>,
-}
-impl Global for Pending {}
-
-#[derive(Clone, PartialEq, Debug, Action)]
-#[action(namespace = menu, no_json)]
-struct RunItem {
-    menu: usize,
-    item: usize,
-}
-
-pub fn init(cx: &mut App) {
-    cx.set_global(Pending::default());
-    cx.on_action(|run: &RunItem, cx| {
-        let pending = cx.global_mut::<Pending>();
-        if pending.menu != run.menu {
-            return;
-        }
-        let handler = pending.handlers.get_mut(run.item).and_then(Option::take);
-        if let (Some(handler), Some(window)) = (handler, pending.window) {
-            cx.defer(move |cx| _ = window.update(cx, |_, window, cx| handler(window, cx)));
-        }
-    });
-}
-
 /// A native menu whose items run closures.
+#[derive(Default)]
 pub struct Menu {
-    menu: NativeMenu,
-    id: usize,
-    handlers: Vec<Option<Handler>>,
-    dark: bool,
+    /// `None` is a separator.
+    rows: Vec<Option<(Row, Handler)>>,
 }
 
 impl Menu {
-    pub fn new(cx: &App) -> Self {
-        Self {
-            menu: NativeMenu::new(),
-            id: cx.global::<Pending>().menu + 1,
-            handlers: Vec::new(),
-            dark: crate::theme::palette(cx).dark,
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    fn action(&mut self, run: impl FnOnce(&mut Window, &mut App) + 'static) -> Box<dyn Action> {
-        self.handlers.push(Some(Box::new(run)));
-        Box::new(RunItem {
-            menu: self.id,
-            item: self.handlers.len() - 1,
-        })
+    fn row(
+        mut self,
+        label: impl Into<String>,
+        icon: Option<IconName>,
+        enabled: bool,
+        run: impl FnOnce(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        let svg = icon.and_then(|icon| Assets.load(&icon.path()).ok().flatten());
+        let row = Row {
+            label: label.into(),
+            icon: svg.map(Cow::into_owned),
+            enabled,
+        };
+        self.rows.push(Some((row, Box::new(run))));
+        self
     }
 
     pub fn item(
-        mut self,
-        label: impl Into<SharedString>,
+        self,
+        label: impl Into<String>,
         icon: IconName,
         enabled: bool,
         run: impl FnOnce(&mut Window, &mut App) + 'static,
     ) -> Self {
-        let action = self.action(run);
-        let icon = self.tinted(icon, enabled);
-        self.menu = self
-            .menu
-            .menu_with_icon_disabled(label, icon, !enabled, action);
-        self
+        self.row(label, Some(icon), enabled, run)
     }
 
-    /// An item with a check mark. Windows can't draw a disabled check mark item with an
-    /// icon, so it has none.
+    /// An item with a check mark in place of its icon.
     pub fn toggle(
-        mut self,
-        label: impl Into<SharedString>,
+        self,
+        label: impl Into<String>,
         checked: bool,
         enabled: bool,
         run: impl FnOnce(&mut Window, &mut App) + 'static,
     ) -> Self {
-        let action = self.action(run);
-        self.menu = if enabled {
-            self.menu.menu_with_check(label, checked, action)
-        } else {
-            self.menu.menu_with_disabled(label, true, action)
-        };
-        self
+        self.row(label, checked.then_some(IconName::Check), enabled, run)
     }
 
     pub fn separator(mut self) -> Self {
-        self.menu = self.menu.separator();
+        self.rows.push(None);
         self
-    }
-
-    /// Windows draws menu images as they are, so they get the text color here.
-    fn tinted(&self, icon: IconName, enabled: bool) -> Icon {
-        let color = match (self.dark, enabled) {
-            (true, true) => "#ffffff",
-            (false, true) => "#1a1a1a",
-            (true, false) => "#6d6d6d",
-            (false, false) => "#a0a0a0",
-        };
-        let svg = Assets.load(&icon.path()).ok().flatten().unwrap_or_default();
-        let svg = String::from_utf8_lossy(&svg).replace("currentColor", color);
-        Icon::default().data(svg.as_bytes())
     }
 
     /// Opens the menu at a position in `window`.
     pub fn show(self, position: Point<Pixels>, window: &mut Window, cx: &mut App) {
-        cx.set_global(Pending {
-            menu: self.id,
-            window: Some(window.window_handle()),
-            handlers: self.handlers,
-        });
-        self.menu.show(position, window, cx);
+        let (theme, palette) = (cx.theme(), theme::palette(cx));
+        let colors = Colors {
+            background: theme.popover,
+            hover: palette.selected,
+            text: theme.foreground,
+            disabled: palette.text_tertiary,
+            border: palette.selected,
+        };
+        let renderer = cx.svg_renderer();
+        let physical = |p: Pixels| (f32::from(p) * window.scale_factor()).round() as i32;
+        let at = (physical(position.x), physical(position.y));
+        let hwnd = win::hwnd_of(window);
+        let handle = window.window_handle();
+        cx.spawn(async move |cx| {
+            let mut handlers = Vec::with_capacity(self.rows.len());
+            let mut rows = Vec::with_capacity(self.rows.len());
+            for row in self.rows {
+                let (row, handler) = row.unzip();
+                rows.push(row);
+                handlers.push(handler);
+            }
+            let chosen = popup_menu::run(hwnd, at, rows, &colors, renderer);
+            if let Some(handler) = chosen.and_then(|i| handlers.swap_remove(i)) {
+                _ = handle.update(cx, |_, window, cx| handler(window, cx));
+            }
+        })
+        .detach();
     }
 }
 
@@ -224,7 +191,7 @@ pub fn vm_menu(guid: &str, cx: &App) -> Menu {
             }
         };
 
-    let mut menu = Menu::new(cx)
+    let mut menu = Menu::new()
         .item("Start / Resume", IconName::Play, startable && settled, {
             let start = change(VmStateChange::Enabled);
             let guid = id();
@@ -505,10 +472,10 @@ fn revert(guid: String, window: &mut Window, cx: &mut App) {
 }
 
 /// The menu of a saved remote host, wherever it appears.
-pub fn remote_menu(address: &str, cx: &App) -> Menu {
+pub fn remote_menu(address: &str) -> Menu {
     let id = || address.to_owned();
     let (connect, edit, forget) = (id(), id(), id());
-    Menu::new(cx)
+    Menu::new()
         .item("Connect", IconName::Plug, true, move |window, cx| {
             workspace::open_remote(&connect, window, cx)
         })
