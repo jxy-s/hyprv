@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="src/resources/hyprv.png" alt="hyprv" width="128" height="128" />
+<img src="assets/hyprv.png" alt="hyprv" width="128" height="128" />
 
 # hyprv
 

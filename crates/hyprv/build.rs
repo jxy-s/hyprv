@@ -5,5 +5,5 @@
 mod resources;
 
 fn main() {
-    resources::embed("resources/hyprv.rc", &["../../src/resources/hyprv.ico"]);
+    resources::embed("resources/hyprv.rc", &["../../assets/hyprv.ico"]);
 }

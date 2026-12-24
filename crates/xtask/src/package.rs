@@ -58,7 +58,7 @@ pub fn run(options: Options) -> Result<()> {
         .nth(2)
         .context("the workspace moved")?;
     let packaging = root.join("packaging");
-    let version = version(root)?;
+    let version = version()?;
     let tag = options.tag.clone().unwrap_or(format!("v{version}"));
     // Every tool runs on x64, also emulated: the signing client is x64 only.
     let tool = |name: &str| {
@@ -86,10 +86,7 @@ pub fn run(options: Options) -> Result<()> {
     for (arch, triple) in ARCHES {
         step(&format!("Packing {arch}"));
         let stage = dist.join("obj").join(format!("stage-{arch}"));
-        copy_folder(
-            &root.join("src").join("package").join("Assets"),
-            &stage.join("Assets"),
-        )?;
+        copy_folder(&packaging.join("Assets"), &stage.join("Assets"))?;
         let staged_manifest = stage.join("AppxManifest.xml");
         let text = fill(&manifest, &[("VERSION", &version), ("ARCH", arch)])?;
         fs::write(&staged_manifest, text)?;
@@ -161,32 +158,13 @@ pub fn run(options: Options) -> Result<()> {
 }
 
 /// The workspace version in the four-part form packages use.
-fn version(root: &Path) -> Result<String> {
+fn version() -> Result<String> {
     let version = env!("CARGO_PKG_VERSION");
     ensure!(
         env!("CARGO_PKG_VERSION_PRE").is_empty(),
         "a package version can't have a suffix: {version}"
     );
-    let version = format!("{version}.0");
-    let path = root
-        .join("src")
-        .join("package")
-        .join("Package.appxmanifest");
-    let manifest = fs::read_to_string(&path).context("could not read Package.appxmanifest")?;
-    let released = identity(&manifest, "Version")?;
-    ensure!(
-        parts(&version)? > parts(released)?,
-        "{version} would not upgrade {released}. Raise the version in Cargo.toml"
-    );
-    Ok(version)
-}
-
-fn parts(version: &str) -> Result<Vec<u16>> {
-    version
-        .split('.')
-        .map(|part| part.parse())
-        .collect::<Result<_, _>>()
-        .with_context(|| format!("not a package version: {version}"))
+    Ok(format!("{version}.0"))
 }
 
 /// An attribute of the manifest's `Identity` element.
@@ -361,12 +339,6 @@ mod tests {
         let manifest = "<?xml version=\"9\"?><Identity\n  Name=\"n\"\n  Version=\"1.2.3.4\" />";
         assert_eq!(identity(manifest, "Version").unwrap(), "1.2.3.4");
         assert!(identity(manifest, "Publisher").is_err());
-    }
-
-    #[test]
-    fn versions_compare_by_number() {
-        assert!(parts("1.10.0.0").unwrap() > parts("1.9.0.1").unwrap());
-        assert!(parts("1.x").is_err());
     }
 
     #[test]

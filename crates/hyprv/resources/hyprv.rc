@@ -1,7 +1,7 @@
 #include "version.h"
 
 // GPUI loads its window icon from ID 1.
-1 ICON "../../src/resources/hyprv.ico"
+1 ICON "../../assets/hyprv.ico"
 
 1 VERSIONINFO
  FILEVERSION    VERSION
