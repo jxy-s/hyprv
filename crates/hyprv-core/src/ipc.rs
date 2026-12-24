@@ -232,6 +232,118 @@ fn put_options(b: &mut Vec<u8>, o: &RdpOptions, strings: [&str; 3]) {
     }
 }
 
+/// A [`Command`] as the session host receives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    Hello {
+        min_version: u8,
+        max_version: u8,
+    },
+    /// The username and domain are not here: supplying them without a password makes the
+    /// control fail a sign-in before it prompts (gotcha #43).
+    Connect {
+        options: RdpOptions,
+        server: String,
+    },
+    ConnectLocalVm {
+        vm: GUID,
+        options: RdpOptions,
+    },
+    Disconnect,
+    Shutdown,
+    UpdateSessionDisplaySettings(DisplaySettings),
+    /// Valid, but hyprv handles it itself or the next command makes up for it.
+    Ignored,
+}
+
+pub fn decode_request(kind: u8, payload: &[u8]) -> Result<Request, Malformed> {
+    let fixed = |size: usize| {
+        if payload.len() == size {
+            Ok(payload)
+        } else {
+            Err(wrong_size(kind, payload))
+        }
+    };
+    Ok(match kind {
+        p2c::HELLO => {
+            let p = fixed(4)?;
+            Request::Hello {
+                min_version: p[0],
+                max_version: p[1],
+            }
+        }
+        p2c::CONNECT => {
+            let (options, server) = get_options(kind, payload)?;
+            Request::Connect { options, server }
+        }
+        p2c::CONNECT_LOCAL_VM => {
+            let (vm, rest) = payload
+                .split_first_chunk::<16>()
+                .ok_or_else(|| wrong_size(kind, payload))?;
+            let (options, _) = get_options(kind, rest)?;
+            let vm = GUID {
+                data1: u32_at(vm, 0),
+                data2: u16_at(vm, 4),
+                data3: u16_at(vm, 6),
+                data4: std::array::from_fn(|i| vm[8 + i]),
+            };
+            Request::ConnectLocalVm { vm, options }
+        }
+        p2c::DISCONNECT => {
+            fixed(0)?;
+            Request::Disconnect
+        }
+        p2c::SHUTDOWN => {
+            fixed(0)?;
+            Request::Shutdown
+        }
+        p2c::UPDATE_SESSION_DISPLAY_SETTINGS => {
+            let p = fixed(28)?;
+            Request::UpdateSessionDisplaySettings(DisplaySettings {
+                width: u32_at(p, 0),
+                height: u32_at(p, 4),
+                physical_width_mm: u32_at(p, 8),
+                physical_height_mm: u32_at(p, 12),
+                orientation: u32_at(p, 16),
+                desktop_scale: u32_at(p, 20),
+                device_scale: u32_at(p, 24),
+            })
+        }
+        p2c::RESIZE | p2c::SET_ENHANCED | p2c::SEND_CTRL_ALT_DEL | p2c::TYPE_TEXT => {
+            Request::Ignored
+        }
+        _ => return Err(Malformed(format!("unknown type {kind}"))),
+    })
+}
+
+/// The options and the server name behind them.
+fn get_options(kind: u8, p: &[u8]) -> Result<(RdpOptions, String), Malformed> {
+    const SIZE: usize = 28;
+    if p.len() < SIZE {
+        return Err(wrong_size(kind, p));
+    }
+    let (head, text) = p.split_at(SIZE);
+    let [server, domain, user] = [16, 20, 24].map(|at| u32_at(head, at) as usize);
+    if server.checked_add(domain).and_then(|n| n.checked_add(user)) != Some(text.len()) {
+        return Err(wrong_size(kind, p));
+    }
+    let options = RdpOptions {
+        port: u16_at(head, 0),
+        desktop_width: u16_at(head, 2),
+        desktop_height: u16_at(head, 4),
+        color_depth: u16_at(head, 6),
+        flags: RdpFlags(u32_at(head, 8)),
+        audio_mode: match head[12] {
+            1 => AudioMode::PlayOnServer,
+            2 => AudioMode::None,
+            _ => AudioMode::Redirect,
+        },
+        dpi_scale_percent: u16_at(head, 13),
+    };
+    let server = String::from_utf8_lossy(&text[..server]).into_owned();
+    Ok((options, server))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RdpErrorCode {
     None,
@@ -249,6 +361,18 @@ impl From<u32> for RdpErrorCode {
             2 => Self::HostStartupFailed,
             3 => Self::ProtocolError,
             _ => Self::Other(raw),
+        }
+    }
+}
+
+impl From<RdpErrorCode> for u32 {
+    fn from(code: RdpErrorCode) -> Self {
+        match code {
+            RdpErrorCode::None => 0,
+            RdpErrorCode::BasicSessionWithShieldedVm => 1,
+            RdpErrorCode::HostStartupFailed => 2,
+            RdpErrorCode::ProtocolError => 3,
+            RdpErrorCode::Other(raw) => raw,
         }
     }
 }
@@ -291,6 +415,75 @@ pub enum Message<'a> {
     HwndReady(u64),
     LogLine { level: u8, text: Cow<'a, str> },
     Event(RdpEvent),
+}
+
+impl Message<'_> {
+    /// A complete frame, header included.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = vec![0; HEADER_SIZE];
+        let with_text = |b: &mut Vec<u8>, text: &str| {
+            b.extend((text.len() as u32).to_le_bytes());
+            b.extend(text.as_bytes());
+        };
+        b[0] = match self {
+            Self::HelloAck { version, status } => {
+                b.extend([*version, *status, 0, 0]);
+                c2p::HELLO_ACK
+            }
+            Self::HwndReady(hwnd) => {
+                b.extend(hwnd.to_le_bytes());
+                c2p::HWND_READY
+            }
+            Self::LogLine { level, text } => {
+                b.extend([*level, 0, 0, 0]);
+                with_text(&mut b, text);
+                c2p::LOG_LINE
+            }
+            Self::Event(event) => match event {
+                RdpEvent::Connecting => c2p::CONNECTING,
+                RdpEvent::Connected {
+                    enhanced,
+                    width,
+                    height,
+                } => {
+                    b.extend([*enhanced as u8, 0, 0, 0]);
+                    b.extend(width.to_le_bytes());
+                    b.extend(height.to_le_bytes());
+                    c2p::CONNECTED
+                }
+                RdpEvent::EnhancedReady(ready) => {
+                    b.extend([*ready as u8, 0, 0, 0]);
+                    c2p::ENHANCED_READY
+                }
+                RdpEvent::Disconnected {
+                    reason,
+                    extended_reason,
+                    fatal,
+                    description,
+                } => {
+                    b.extend(reason.to_le_bytes());
+                    b.extend(extended_reason.to_le_bytes());
+                    b.extend([*fatal as u8, 0, 0, 0]);
+                    with_text(&mut b, description);
+                    c2p::DISCONNECTED
+                }
+                RdpEvent::DesktopResized { width, height } => {
+                    b.extend(width.to_le_bytes());
+                    b.extend(height.to_le_bytes());
+                    c2p::DESKTOP_RESIZED
+                }
+                RdpEvent::Error(code) => {
+                    b.extend(u32::from(*code).to_le_bytes());
+                    c2p::ERROR
+                }
+                RdpEvent::MouseActivated => c2p::MOUSE_ACTIVATED,
+                RdpEvent::ChildExited { .. } => unreachable!("not a wire message"),
+            },
+        };
+        let payload = (b.len() - HEADER_SIZE) as u32;
+        b[4..HEADER_SIZE].copy_from_slice(&payload.to_le_bytes());
+        b
+    }
 }
 
 /// The stream broke the protocol and cannot be resynchronized.
@@ -394,6 +587,11 @@ fn wrong_size(kind: u8, payload: &[u8]) -> Malformed {
 /// `at + 4` must be within `b`.
 fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+/// `at + 2` must be within `b`.
+fn u16_at(b: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([b[at], b[at + 1]])
 }
 
 #[cfg(test)]
@@ -582,6 +780,104 @@ mod tests {
             decode(135, &[9, 0, 0, 0]),
             Ok(Message::Event(RdpEvent::Error(RdpErrorCode::Other(9))))
         );
+    }
+
+    #[test]
+    fn requests_survive_the_trip() {
+        let options = options();
+        let vm = GUID::try_from("01020304-0506-0708-090A-0B0C0D0E0F10").unwrap();
+        let display = DisplaySettings {
+            width: 1,
+            height: 2,
+            physical_width_mm: 3,
+            physical_height_mm: 4,
+            orientation: 5,
+            desktop_scale: 6,
+            device_scale: 7,
+        };
+        let connect = Command::Connect {
+            options: &options,
+            server: "höst",
+            domain: "dom",
+            username: "me",
+        };
+        let local = Command::ConnectLocalVm {
+            vm: &vm,
+            options: &options,
+        };
+        for (command, want) in [
+            (
+                connect,
+                Request::Connect {
+                    options: options.clone(),
+                    server: "höst".into(),
+                },
+            ),
+            (
+                local,
+                Request::ConnectLocalVm {
+                    vm,
+                    options: options.clone(),
+                },
+            ),
+            (Command::Disconnect, Request::Disconnect),
+            (Command::Shutdown, Request::Shutdown),
+            (
+                Command::UpdateSessionDisplaySettings(display),
+                Request::UpdateSessionDisplaySettings(display),
+            ),
+            (Command::TypeText("x"), Request::Ignored),
+        ] {
+            let frame = command.encode();
+            let payload = &frame[HEADER_SIZE..];
+            assert_eq!(decode_request(frame[0], payload), Ok(want));
+        }
+        let frame = connect.encode();
+        for cut in [HEADER_SIZE, frame.len() - 1] {
+            assert!(decode_request(frame[0], &frame[HEADER_SIZE..cut]).is_err());
+        }
+    }
+
+    #[test]
+    fn messages_survive_the_trip() {
+        for message in [
+            Message::HelloAck {
+                version: 3,
+                status: 1,
+            },
+            Message::HwndReady(0x2_0000_0001),
+            Message::LogLine {
+                level: 1,
+                text: "höst".into(),
+            },
+            Message::Event(RdpEvent::Connecting),
+            Message::Event(RdpEvent::Connected {
+                enhanced: true,
+                width: 1024,
+                height: 768,
+            }),
+            Message::Event(RdpEvent::EnhancedReady(true)),
+            Message::Event(RdpEvent::Disconnected {
+                reason: 2308,
+                extended_reason: -1,
+                fatal: true,
+                description: "gone".into(),
+            }),
+            Message::Event(RdpEvent::DesktopResized {
+                width: 1,
+                height: 2,
+            }),
+            Message::Event(RdpEvent::Error(RdpErrorCode::HostStartupFailed)),
+            Message::Event(RdpEvent::MouseActivated),
+        ] {
+            let frame = message.encode();
+            let header = std::array::from_fn(|i| frame[i]);
+            assert_eq!(
+                decode_header(header),
+                Ok((frame[0], frame.len() - HEADER_SIZE))
+            );
+            assert_eq!(decode(frame[0], &frame[HEADER_SIZE..]), Ok(message));
+        }
     }
 
     #[test]

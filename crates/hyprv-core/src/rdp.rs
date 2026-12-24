@@ -5,198 +5,39 @@ use std::{
     os::windows::ffi::OsStrExt,
     path::Path,
     sync::{
-        Arc, LazyLock, Mutex, MutexGuard, PoisonError,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, bail};
 use async_channel::{Receiver, Sender};
 use windows::{
     Win32::{
         Foundation::*,
-        Storage::FileSystem::*,
-        System::{IO::*, JobObjects::*, Pipes::*, Threading::*},
+        System::{JobObjects::*, Threading::*},
         UI::{
             Input::KeyboardAndMouse::{EnableWindow, SetFocus},
             WindowsAndMessaging::*,
         },
     },
-    core::{GUID, HSTRING, PWSTR},
+    core::{GUID, PWSTR},
 };
 
-use crate::ipc::{self, Command, DisplaySettings, Malformed, Message};
 pub use crate::ipc::{
     AudioMode, LOCAL_VM_PORT, REMOTE_PORT, RdpErrorCode, RdpEvent, RdpFlags, RdpOptions,
+};
+use crate::{
+    ipc::{self, Command, DisplaySettings, Malformed, Message},
+    pipe::{Handle, Pipe, Reader, lock, millis},
 };
 
 /// Generous: a cold start loads mstscax from disk. An early exit is noticed at once.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// `None` waits forever.
-fn millis(timeout: Option<Duration>) -> u32 {
-    timeout.map_or(INFINITE, |t| t.as_millis() as u32)
-}
-
-/// A kernel handle closed on drop. Usable from any thread.
-struct Handle(HANDLE);
-unsafe impl Send for Handle {}
-unsafe impl Sync for Handle {}
-impl Drop for Handle {
-    fn drop(&mut self) {
-        unsafe { _ = CloseHandle(self.0) };
-    }
-}
-
-fn event() -> Result<Handle> {
-    Ok(Handle(unsafe { CreateEventW(None, true, false, None)? }))
-}
-
-/// Runs one overlapped request to completion and returns the bytes transferred.
-/// Fails early when `process` exits first.
-fn overlapped(
-    pipe: &Handle,
-    event: &Handle,
-    process: Option<&Child>,
-    timeout: Option<Duration>,
-    start: impl FnOnce(*mut OVERLAPPED) -> windows::core::Result<()>,
-) -> Result<u32> {
-    let mut ov = OVERLAPPED {
-        hEvent: event.0,
-        ..Default::default()
-    };
-    match start(&mut ov) {
-        Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => return Ok(0),
-        Err(e) if e.code() != ERROR_IO_PENDING.to_hresult() => return Err(e.into()),
-        _ => {}
-    }
-    let handles = [event.0, process.map_or(event.0, |p| p.handle.0)];
-    let handles = &handles[..1 + usize::from(process.is_some())];
-    let mut done = 0;
-    unsafe {
-        let completed = WaitForMultipleObjects(handles, false, millis(timeout)) == WAIT_OBJECT_0;
-        if !completed {
-            _ = CancelIoEx(pipe.0, Some(&ov));
-        }
-        // The kernel owns `ov` until the request completes, even a cancelled one.
-        match GetOverlappedResult(pipe.0, &ov, &mut done, true) {
-            Err(_) if !completed => bail!("hyprv-rdphost.exe did not respond"),
-            result => result?,
-        }
-    }
-    Ok(done)
-}
-
-/// Overlapped so a pending read doesn't block writers.
-struct Pipe {
-    handle: Handle,
-    writer: Mutex<Writer>,
-}
-
-struct Writer {
-    event: Handle,
-    /// A partial frame went out, so nothing after it would parse.
-    broken: bool,
-}
-
-impl Pipe {
-    fn create(name: &str) -> Result<Self> {
-        let handle = unsafe {
-            CreateNamedPipeW(
-                &HSTRING::from(name),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                1,
-                ipc::PIPE_BUFFER,
-                ipc::PIPE_BUFFER,
-                0,
-                None,
-            )
-        };
-        if handle.is_invalid() {
-            return Err(windows::core::Error::from_thread())
-                .context("could not create the pipe for hyprv-rdphost.exe");
-        }
-        Ok(Self {
-            handle: Handle(handle),
-            writer: Mutex::new(Writer {
-                event: event()?,
-                broken: false,
-            }),
-        })
-    }
-
-    fn send(&self, command: Command) -> Result<()> {
-        let frame = command.encode();
-        let mut writer = lock(&self.writer);
-        ensure!(
-            !writer.broken,
-            "the connection to hyprv-rdphost.exe is broken"
-        );
-        let sent = overlapped(
-            &self.handle,
-            &writer.event,
-            None,
-            Some(WRITE_TIMEOUT),
-            |ov| unsafe { WriteFile(self.handle.0, Some(&frame), None, Some(ov)) },
-        );
-        if !matches!(sent, Ok(n) if n as usize == frame.len()) {
-            writer.broken = true;
-            sent.context("could not send to hyprv-rdphost.exe")?;
-            bail!("could not send a whole message to hyprv-rdphost.exe");
-        }
-        Ok(())
-    }
-}
-
-/// The read side. One exists per pipe, so its event and buffer are reused.
-struct Reader {
-    event: Handle,
-    payload: Vec<u8>,
-}
-
-impl Reader {
-    fn new() -> Result<Self> {
-        Ok(Self {
-            event: event()?,
-            payload: Vec::new(),
-        })
-    }
-
-    /// The error is [`Malformed`] when the stream is corrupt, anything else when it ended.
-    fn next(&mut self, pipe: &Pipe, timeout: Option<Duration>) -> Result<Message<'_>> {
-        let mut header = [0; ipc::HEADER_SIZE];
-        read_exact(pipe, &self.event, &mut header, timeout)?;
-        let (kind, size) = ipc::decode_header(header)?;
-        self.payload.resize(size, 0);
-        read_exact(pipe, &self.event, &mut self.payload, timeout)?;
-        Ok(ipc::decode(kind, &self.payload)?)
-    }
-}
-
-fn read_exact(
-    pipe: &Pipe,
-    event: &Handle,
-    mut buf: &mut [u8],
-    timeout: Option<Duration>,
-) -> Result<()> {
-    while !buf.is_empty() {
-        let n = overlapped(&pipe.handle, event, None, timeout, |ov| unsafe {
-            ReadFile(pipe.handle.0, Some(&mut *buf), None, Some(ov))
-        })?;
-        ensure!(n > 0, "hyprv-rdphost.exe closed its pipe");
-        buf = &mut buf[n as usize..];
-    }
-    Ok(())
-}
 
 /// Reaps every rdphost when this process dies, however it dies.
 static CHILD_JOB: LazyLock<windows::core::Result<Handle>> = LazyLock::new(|| unsafe {
@@ -297,21 +138,24 @@ struct Session {
     label: Mutex<String>,
 }
 
+fn next<'a>(reader: &'a mut Reader, pipe: &Pipe, timeout: Option<Duration>) -> Result<Message<'a>> {
+    let (kind, payload) = reader.next(pipe, timeout)?;
+    Ok(ipc::decode(kind, payload)?)
+}
+
 impl Session {
+    fn send(&self, command: Command) -> Result<()> {
+        self.pipe.send(&command.encode(), Some(WRITE_TIMEOUT))
+    }
+
     fn handshake(&self, reader: &mut Reader) -> Result<isize> {
         let pipe = &self.pipe;
-        overlapped(
-            &pipe.handle,
-            &reader.event,
-            Some(&self.child),
-            Some(HANDSHAKE_TIMEOUT),
-            |ov| unsafe { ConnectNamedPipe(pipe.handle.0, Some(ov)) },
-        )?;
-        pipe.send(Command::Hello {
+        pipe.accept(&self.child.handle, HANDSHAKE_TIMEOUT)?;
+        self.send(Command::Hello {
             min_version: ipc::PROTOCOL_VERSION,
             max_version: ipc::PROTOCOL_VERSION,
         })?;
-        match reader.next(pipe, Some(HANDSHAKE_TIMEOUT))? {
+        match next(reader, pipe, Some(HANDSHAKE_TIMEOUT))? {
             Message::HelloAck {
                 version: ipc::PROTOCOL_VERSION,
                 status: 0,
@@ -321,7 +165,7 @@ impl Session {
             }
             other => bail!("unexpected {other:?} from hyprv-rdphost.exe"),
         }
-        match reader.next(pipe, Some(HANDSHAKE_TIMEOUT))? {
+        match next(reader, pipe, Some(HANDSHAKE_TIMEOUT))? {
             Message::HwndReady(popup) if popup != 0 => Ok(popup as isize),
             other => bail!("unexpected {other:?} from hyprv-rdphost.exe"),
         }
@@ -331,7 +175,7 @@ impl Session {
     /// a child blocked on a full pipe could not shut down.
     fn pump(&self, mut reader: Reader, events: &Sender<RdpEvent>) {
         let error = loop {
-            match reader.next(&self.pipe, None) {
+            match next(&mut reader, &self.pipe, None) {
                 Ok(Message::Event(event)) => _ = events.try_send(event),
                 Ok(Message::LogLine { text, .. }) => self.log(&text),
                 Ok(other) => crate::log!("[rdp] ignoring {other:?}"),
@@ -362,7 +206,7 @@ impl Session {
 
     fn shut_down(&self) {
         let deadline = Instant::now() + SHUTDOWN_WAIT;
-        if let Err(e) = self.pipe.send(Command::Shutdown) {
+        if let Err(e) = self.send(Command::Shutdown) {
             crate::log!("[rdp] pid={}: {e:#}", self.child.pid);
         }
         let left = deadline.saturating_duration_since(Instant::now());
@@ -544,9 +388,7 @@ impl RdpClient {
     pub fn connect_local_vm(&self, vm_guid: &str, options: &RdpOptions) -> Result<()> {
         let vm = &GUID::try_from(vm_guid)
             .with_context(|| format!("{vm_guid:?} is not a virtual machine ID"))?;
-        self.session
-            .pipe
-            .send(Command::ConnectLocalVm { vm, options })
+        self.session.send(Command::ConnectLocalVm { vm, options })
     }
 
     /// Opens a session to an RDP server. The control prompts for the password itself.
@@ -557,7 +399,7 @@ impl RdpClient {
         username: Option<&str>,
         options: &RdpOptions,
     ) -> Result<()> {
-        self.session.pipe.send(Command::Connect {
+        self.session.send(Command::Connect {
             options,
             server,
             domain: domain.unwrap_or_default(),
@@ -671,7 +513,6 @@ impl RdpClient {
     /// A failure means the child is gone, which [`RdpEvent::ChildExited`] reports.
     fn send(&self, command: Command) -> bool {
         self.session
-            .pipe
             .send(command)
             .inspect_err(|e| crate::log!("[rdp] pid={}: {e:#}", self.pid()))
             .is_ok()
@@ -787,14 +628,15 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs bin/x64/Release/hyprv-rdphost.exe and a desktop session"]
+    #[ignore = "needs hyprv-rdphost.exe (or HYPRV_RDPHOST) and a desktop session"]
     fn rdphost_round_trip() {
         use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 
-        let exe = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../bin/x64/Release/hyprv-rdphost.exe")
-            .canonicalize()
-            .unwrap();
+        let exe = std::env::var_os("HYPRV_RDPHOST").map_or_else(
+            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/hyprv-rdphost.exe"),
+            Into::into,
+        );
+        let exe = exe.canonicalize().unwrap();
         let client = RdpClient::spawn(&exe, "round trip").unwrap();
         let popup = client.popup().clone();
         let (hwnd, _) = popup.live().unwrap();
