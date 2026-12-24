@@ -538,6 +538,8 @@ fn security() {
 fn powershell(script: &str) -> String {
     let output = Command::new("powershell")
         .args(["-NoProfile", "-Command", script])
+        // PowerShell 7's module path hides the modules of Windows PowerShell.
+        .env_remove("PSModulePath")
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
