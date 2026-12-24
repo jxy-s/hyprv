@@ -5,22 +5,28 @@ description: Sub-area file-scoping for running multiple agents in parallel on th
 
 # Multi-agent guidance
 
-If running multiple agents in parallel on this repo, give each a clearly scoped sub-area to avoid stepping on each other. (The canonical "concern → file" map lives in the path-scoped rules under `.claude/rules/` — start at `.claude/rules/src-conventions.md`'s area index → `.claude/rules/app.md` etc.; the list below is the parallel-work scoping on top of it.)
+Give each agent an area of its own. The files of one area may be edited together; crossing into another needs coordination.
 
-- **Rail / VM list / context menu**: `MainWindow.xaml.cpp` lines that touch `RenderRail` / `CreateRailItem` + `src/app/ui/VmTileFactory.cpp` `BuildVmContextMenu`.
-- **Info flyout**: `MainWindow.xaml.cpp` `UpdateInfoFlyout*` / `ResetFlyoutSections`.
-- **Welcome page**: `src/app/WelcomePage.xaml{,.h,.cpp}` + `MainWindow.xaml.cpp` (`OpenWelcomeTab`, `ReplaceTabWith`, `CloseTabItem`).
-- **App Settings page**: `src/app/AppSettingsPage.xaml{,.h,.cpp}`.
-- **VM settings editor (modal)**: `src/app/VmSettingsDialog.xaml{,.h,.cpp}`.
-- **New VM wizard (modal)**: `src/app/NewVmDialog.xaml{,.h,.cpp}` + `VMManager::CreateVM` + `MainWindow::OpenNewVmDialog`.
-- **Remote Hosts**: `src/app/RemoteHostTabPage.xaml{,.h,.cpp}` + `src/app/RemoteHostDialog.xaml{,.h,.cpp}` + `MainWindow::{OpenRemoteHostTab,OpenRemoteHostDialog,ForgetRemoteHost,RenderRemoteHostsRail}` + the welcome "Remote Hosts" section + `RdpHost::OnConnect` + the `remoteHosts` Settings section. Touches `RdpIpc.h` (coordinate per below).
-- **Tab lifecycle / rdpHost popup**: `src/app/VmTabPage.xaml{,.h,.cpp}`.
-- **Tab tear-away / multi-window**: the drag handlers + `WindowUnderPoint` / `MoveTabToThisWindow` / `SpawnWindowForTab` / `AdoptMovedTab` / `HandleSourceAfterDetach` in `MainWindow.xaml.cpp`, the TabView + `rootGrid` + `titleBarTrailing` drop markup in `MainWindow.xaml`, and `src/app/ui/WindowManager.{h,cpp}`. Cuts across `m_isPrimary` persistence gating + the `VMManager` multicast subscription — coordinate with the WMI/VM-state owner if touching `VMManager`. Gotchas #44–48.
-- **Theme / appearance**: `MainWindow.xaml.cpp` `ApplyAppearance` / `UpdateBackdropTintOpacity` + `src/app/App.xaml`.
-- **Popup chrome helpers**: `src/app/ui/PopupBackdrop.{h,cpp}`, `src/app/ui/ConfirmDialog.{h,cpp}`.
-- **IPC protocol**: `src/shared/RdpIpc.h` — coordinate ANY change here through a single agent; both `src/app/` and `src/rdphost/` need a matching update.
-- **Settings**: `src/app/settings/`.
-- **WMI / VM state**: `src/app/vm/` and `src/app/wmi/`.
-- **rdphost child process internals**: `src/rdphost/`.
+| Area | Files |
+|---|---|
+| VM list, menus | `crates/hyprv/src/{rail,menus}.rs` |
+| Info panel | `crates/hyprv/src/flyout.rs` |
+| Welcome page | `crates/hyprv/src/welcome.rs` |
+| Settings page | `crates/hyprv/src/app_settings.rs` |
+| VM settings dialog | `crates/hyprv/src/vm_settings/` |
+| New VM dialog | `crates/hyprv/src/new_vm.rs`, `crates/hyprv-core/src/vm/create.rs` |
+| Remote hosts | `crates/hyprv/src/{remote_tab,remote_host_dialog}.rs` |
+| Sessions | `crates/hyprv/src/{session,vm_tab}.rs`, `crates/hyprv-core/src/rdp.rs` |
+| Windows, tabs, dragging | `crates/hyprv/src/{workspace,tabs,app}.rs` |
+| Dialogs, theme, shared controls | `crates/hyprv/src/{dialogs,theme,ui,win,pickers}.rs` |
+| Hyper-V | `crates/hyprv-core/src/{wmi,model}.rs`, `crates/hyprv-core/src/vm/` |
+| Settings file, log | `crates/hyprv-core/src/{settings,log}.rs` |
+| Session host | `crates/hyprv-rdphost/` |
+| Packaging | `crates/xtask/`, `packaging/` |
 
-When in doubt, claim a sub-area on `.claude/PLAN.md` under "in-flight" and don't cross those file boundaries.
+- **One agent at a time for `crates/hyprv-core/src/{ipc,pipe}.rs`.** Both programs use them. The others wait until the change has landed.
+- `workspace.rs`, `tabs.rs` and `settings.rs` are touched by many features. Give them one owner and send the others' changes there.
+- Agents in one checkout share `target/`, so their builds wait for each other. Use a worktree each for longer work.
+- **Only one agent runs live Hyper-V tests** (`rules/rust.md`).
+
+Claim an area in `.claude/PLAN.md` under "In flight".

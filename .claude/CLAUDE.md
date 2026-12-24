@@ -1,36 +1,41 @@
-# hyprv — Claude project briefing
+# hyprv: Claude project briefing
 
-Read this before touching anything. It's deliberately small: src-specific navigation and conventions live in path-scoped rules under `.claude/rules/` that load lazily when you open the matching subtree (`.claude/rules/src-conventions.md` is the area index). Deep detail lives in `docs/`; recipes live in skills.
+Read this before touching anything. It's deliberately small. Conventions for the code are in `.claude/rules/rust.md`, which loads when you open a file under `crates/` or `packaging/`. Detail is in `docs/`, recipes are in skills.
 
 ## What hyprv is
 
-A Hyper-V VM client for Windows. C++/WinRT + WinUI 3. From-scratch rewrite of the older VMPlex (C#/WPF, sibling repo). Debug builds are unpackaged; Release ships as a signed MSIX bundle (see the `release` skill). Full mental model + diagrams: `docs/ARCHITECTURE.md` (wire protocol: `docs/IPC.md`). Two architectural points drive most of the design:
+A Hyper-V VM client for Windows, in Rust with GPUI. Successor of VMPlex (C#/WPF, sibling repo). Ships as a signed MSIX bundle (`release` skill). How it works: `docs/ARCHITECTURE.md`; wire protocol: `docs/IPC.md`. Two points drive most of the design:
 
-- **Out-of-process RDP host (`hyprv-rdphost.exe`).** VMPlex hosted the leaky `mstscax` ActiveX control in-process; closing a tab leaked handles+memory until the process died. hyprv spawns one child per VM tab to host mstscax over named-pipe IPC; closing a tab tears down the child so the parent's working set stays clean. Wire contract: `src/shared/RdpIpc.h`.
-- **Multi-window (tab tear-away).** A tab can be dragged out into its own `MainWindow` or onto another window's strip. A strong-ref `ui/WindowManager` registry keeps torn windows alive; the moved `TabViewItem` (+ its live `RdpHostClient` + rdphost child) re-parents intact via `AdoptMovedTab`. One window is `m_isPrimary` and persists geometry + open tabs. Gotchas #44–48.
-
-## Two implementations of the app
-
-`hyprv.exe` exists twice: the C++/WinUI 3 app in `src/app/`, and its Rust + GPUI port in `crates/` with packaging in `packaging/`. So does `hyprv-rdphost.exe`: C++ in `src/rdphost/`, Rust in `crates/hyprv-rdphost/`. All of them share the IPC contract and `settings.json`. Rules for the Rust app: `.claude/rules/rust.md`. Everything below about WinUI, XAML and coroutines applies to the C++ app only; the Hyper-V, WMI and mstscax gotchas apply to both.
+- **Out-of-process RDP host (`hyprv-rdphost.exe`).** The Remote Desktop control (`mstscax`) leaks handles and memory. hyprv starts one host process per session tab and talks to it over a named pipe, so closing the tab gets everything back. Never move the control into `hyprv.exe`.
+- **The guest is a separate window on top of ours.** The host's popup covers the tab's content area, so anything hyprv draws in its own window is hidden under it. Dialogs are real windows and menus are Win32 menus for that reason. Tabs can move between windows and take their popup along.
 
 ## Repository layout
 
-The Rust app is in `crates/`. All C++ source is under `src/`: `src/app/` = main WinUI 3 app (`hyprv.exe`); `src/rdphost/` = out-of-process mstscax host (`hyprv-rdphost.exe`); `src/shared/RdpIpc.h` = the IPC wire contract shared by both. Intermediates → `src/obj/`, final binaries → `bin/` (both gitignored). For where a concern lives, see `.claude/rules/src-conventions.md` (area index) → the per-area rules, and the `multi-agent` skill for parallel-work scoping.
+| Path | Holds |
+|---|---|
+| `crates/hyprv` | the app |
+| `crates/hyprv-core` | Hyper-V, settings, log, session host client, IPC. No UI |
+| `crates/hyprv-rdphost` | the session host |
+| `crates/xtask` | `cargo xtask package` |
+| `packaging/` | MSIX manifest, `.appinstaller` template, tile images |
+| `assets/` | the icon |
+| `docs/` | architecture, IPC, gotchas |
 
-## Build / release
+`target/` and `dist/` are build output.
 
-Build + validate via the `build` and `verify` skills (VS 2026 DevShell + `msbuild hyprv.slnx` — never the vcxproj directly). Release (signed MSIX x64+ARM64 via `.appinstaller`, Azure Trusted Signing) via the `release` skill. Gotchas #50–54.
+## Build, check, release
 
-## Hard-won gotchas — two strict rules
+`build`, `verify` and `launch` skills for daily work, `release` for a signed bundle. Always pass `--data-dir <temp dir>` when testing: without it the app uses the real settings and reconnects the saved tabs.
 
-**`docs/GOTCHAS.md` is the single source of truth** for every subtle, expensive-to-rediscover invariant (rdphost/mstscax/IPC, WMI, tab tear-away, theme, MSIX, naming, …), grouped by area and numbered.
+## Gotchas: two strict rules
 
-1. **Consult — ALWAYS.** Before touching any known-trap area (WMI `Modify*`/`Add*`, mstscax/RDP options, the rdphost popup or IPC wire format, tab drag/tear-away, multi-window, backdrop/theme chrome, ContentDialog/coroutine lifetime, boot order, storage/NIC/security/snapshot/serial-port edits, VM creation, MSIX packaging), read the matching `docs/GOTCHAS.md` section FIRST. It's also the first place to look for any "saves fine but nothing happens" silent-no-op.
-2. **Record — ALWAYS into `docs/GOTCHAS.md`, NEVER here.** New invariant → next number in the right area section (and inline at the code site). Keep CLAUDE.md and the rules free of gotcha detail.
+**`docs/GOTCHAS.md` is the single source of truth** for every subtle, expensive-to-rediscover fact about Hyper-V, the Remote Desktop control and MSIX, grouped by area and numbered.
+
+1. **Consult it, always.** Before touching WMI `Modify*`/`Add*`/`Remove*` calls, RDP options, the popup, the IPC format, connect and reconnect logic, boot order, storage, network adapters, security, snapshots, COM ports, VM creation or packaging, read the matching section FIRST. It's also the first place to look for anything that "saves fine but nothing happens".
+2. **Record new ones there, never here.** Next number, right section, and a short note at the code site.
 
 ## See also
 
-- `.claude/rules/src-conventions.md` — coding conventions, naming rule, area index into the per-area rules (all load lazily by path)
-- `docs/{GOTCHAS,ARCHITECTURE,IPC}.md` — gotcha detail, component diagrams, wire protocol
-- `.claude/PLAN.md` — roadmap index → `.claude/plans/` (active work, decisions, open questions; completed work archived under `plans/completed/`)
-- `.claude/skills/{build,verify,release,multi-agent}/SKILL.md` — build, validation, release, parallel-work scoping
+- `.claude/rules/rust.md`: crate layout, rules, commands
+- `.claude/PLAN.md`: roadmap index into `.claude/plans/`
+- `.claude/skills/`: `build`, `launch`, `verify`, `release`, `multi-agent`

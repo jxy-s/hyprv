@@ -1,346 +1,141 @@
 # hyprv architecture
 
-This document is a deeper walkthrough than `CLAUDE.md`. Read CLAUDE.md first for the elevator pitch and file map; come here when you need to understand how something actually works.
-
-## The Rust app
-
-`crates/` holds a port of `hyprv.exe` and `hyprv-rdphost.exe` to Rust, with GPUI for the UI. The process model is the same: one `hyprv-rdphost.exe` per session, over the IPC in `docs/IPC.md`. The rest of this document describes the C++ app; the counterparts are:
-
-| C++ | Rust |
-|---|---|
-| `VMManager` | `VmManager` in `crates/hyprv-core/src/vm/` |
-| `RdpHostClient` | `RdpClient` in `crates/hyprv-core/src/rdp.rs` |
-| `Settings`, `HyprvAppLog` | `settings.rs`, `log.rs` in `hyprv-core` |
-| `MainWindow`, `WindowManager` | `crates/hyprv/src/workspace.rs` |
-| `VmTabPage`, `RemoteHostTabPage` | `vm_tab.rs`, `remote_tab.rs`, sharing `session.rs` |
-| `ContentDialog`s | `dialogs.rs`: real top-level windows, so they stack above the guest |
-| XAML `MenuFlyout`s | `menus.rs`: Win32 menus, for the same reason |
-
-Three threads matter: GPUI's UI thread, the poll thread (`vm/poll.rs`; a light read each second and a full one every 5 s or after a change), and a guest-data thread, because guest IPs and KVP take seconds to read.
+How hyprv works and why. The layout and rules for working on it are in `.claude/CLAUDE.md` and `.claude/rules/rust.md`, the wire protocol in `docs/IPC.md`, and the traps in `docs/GOTCHAS.md`.
 
 ## Two processes
 
-### `hyprv.exe` — the WinUI 3 app
+**`hyprv.exe`** (`crates/hyprv`) has the windows, tabs, pages and dialogs, drawn with GPUI. It talks to Hyper-V and owns the settings and the log through `crates/hyprv-core`, which has no UI.
 
-Owns:
-- The single top-level Window + its HWND subclass.
-- The title bar (custom, extending into the caption area Windows-Terminal-style).
-- The tab strip (a single `TabView`, header-only — content is mounted into a separate `tabContentHost` `ContentControl`).
-- The left rail (window-level VM browser).
-- The right info flyout (window-level VM detail panel).
-- One `VmTabPage` UserControl per open tab. Each owns one `RdpHostClient` + one spawned `hyprv-rdphost.exe`.
-- `VMManager` (process-wide singleton) — WMI polling, state-change requests.
-- `Settings` (process-wide singleton) — persisted prefs.
-- `HyprvAppLog` — the unified file logger.
+**`hyprv-rdphost.exe`** (`crates/hyprv-rdphost`) holds the Remote Desktop control (`mstscax`) for **one** session. hyprv starts one per session tab.
 
-### `hyprv-rdphost.exe` — the out-of-process RDP host
-
-One instance per open VM tab. Owns:
-- A `WS_POPUP` top-level window (the "popup") that the parent re-parents via `GWLP_HWNDPARENT` so it tracks the parent's lifetime + alt-tab grouping.
-- An `AtlAxWin140` child of the popup, hosting the `MsTscAx.MsTscAx.9` ActiveX (mstscax) — the actual RDP client.
-- A named-pipe `IpcClient` chatting with the parent over `src/shared/RdpIpc.h`.
-- A `DispSink` (`IDispatch` implementation) bound via `IConnectionPoint` to mstscax's `IMsTscAxEvents` so we receive `OnConnecting` / `OnConnected` / `OnLoginComplete` / `OnRemoteDesktopSizeChange` / `OnDisconnected`.
-
-The popup is intentionally a top-level Win32 window, not a `WS_CHILD` of the WinUI XAML island. WinUI 3 renders via DirectComposition swap chains that paint over any same-process HWND children; making the rdphost popup an owned top-level dodges that Z-order trap. See `src/shared/RdpIpc.h` + `RdpHostClient::Impl::EmbedInto` for the cross-process re-parent dance.
-
-## Process lifetime
-
-### Spawning a tab
-
-1. User double-clicks a VM in the rail (`MainWindow::CreateRailItem`'s `DoubleTapped` handler).
-2. `MainWindow::OpenVmTab(guid, name)` constructs a `VmTabPage`, calls `Initialize(guid)`, `SetWindowHwnd(parentHwnd)`, builds a `TabViewItem`, attaches the VM context menu, stashes the `VmTabPage` projection in `TabViewItem.Tag`, appends it to `TabView.TabItems`, selects it.
-3. `MainWindow::OnTabSelectionChanged` mounts the active `VmTabPage` into `tabContentHost.Content()`, calls `ShowPopup()`/`HidePopup()` on the right pages.
-4. The mounted `VmTabPage`'s `Loaded` event fires → `OnLoaded()` → `UpdatePlaceholderAndClient()`. If the VM is `Running`, `StartConnection()` runs:
-   - `RdpHostClient` ctor (no IPC yet)
-   - `m_client->ConnectLocalVm(...)` →
-     - `Impl::SpawnAndHandshake()`: creates the named pipe server, spawns `hyprv-rdphost.exe --pipe=<id>` with `CREATE_SUSPENDED`, assigns to the process-wide kill-on-job-close `JobObject`, `ResumeThread`, waits for `ConnectNamedPipe`, exchanges `Hello`/`HelloAck`, reads `HwndReady` (the child's popup HWND).
-     - `Impl::EmbedInto(parentHwnd, sx, sy, w, h)`: cross-process `SetWindowLongPtr GWLP_HWNDPARENT` + `SetWindowPos`. Popup is now an owned top-level of the parent.
-     - `Impl::SendP2C(P2C::ConnectLocalVm, ...)`: tells the child to call mstscax `Connect()`.
-     - `Impl::StartRxLoop()`: async dispatcher of child events.
-5. mstscax fires `OnConnected` → IPC `Connected` → `VmTabPage`'s `OnConnected` callback flips `m_connected = true`, calls `UpdateRdphostBounds()` (re-pin), calls `m_client->Show()` (cross-process `ShowWindow`).
-
-### Tearing down a tab
-
-1. User clicks ✕ on a tab → `MainWindow::OnTabCloseRequested`.
-2. `HidePopup()` first (cross-process `ShowWindow(SW_HIDE)` to avoid a flash).
-3. `impl->ShutdownClient()` — `RdpHostClient::Stop()` sends `P2C::Shutdown`, waits up to 2s, `TerminateProcess` as fallback.
-4. Clear `tabContentHost.Content()` if this was the mounted page.
-5. `item.Tag(nullptr)` to drop the TabView item-cache's strong ref to the `VmTabPage`.
-6. `RemoveAt(idx)` on `TabView.TabItems`.
-
-The job-object safety net: every spawned `hyprv-rdphost.exe` is in a process-wide `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` job. If the parent crashes or is `TerminateProcess`'d, the OS reaps all child rdphost processes. No orphans.
-
-### Restoring a tab on launch (cold start)
-
-`Settings.openTabs` is the persisted list of `{type, identifier}` entries (`welcome` / `vm` / `settings`). `MainWindow::OnActivated` invokes `RestoreOpenTabs` synchronously after attaching the window subclass. There are two timing traps that fall out of doing this on launch:
-
-**Trap 1 — `VMManager::GetByGuid` returns `nullopt` for every VM tab during restore.** `OnActivated` runs on the UI thread; `VMManager`'s poll thread is a separate apartment and hasn't completed its first WMI snapshot yet. So `RestoreOpenTabs` can't use `GetByGuid` to fetch the VM's `elementName` for the tab header — every call returns null, and a naive "skip null" branch would silently drop every VM tab, then write the truncated list back to `settings.json` at the end of restore (data loss on every launch).
-
-The fix is twofold:
-- `RestoreOpenTabs` opens VM tabs unconditionally with an empty display name. `VmTabPage::UpdateVmTabHeader` resolves the header on the first `OnVmManagerChanged` tick after VMManager finishes its first poll.
-- `VmTabPage::UpdatePlaceholderAndClient` uses a new `VMManager::HasFirstSnapshot()` accessor (returns `m_pollGen.load() > 0`) to disambiguate "VM not in cache YET" from "VM was deleted between sessions." When `!vmOpt && !HasFirstSnapshot()`, show the centered `loadingOverlay` (same visual as `WelcomePage::welcomeLoadingOverlay`) and DON'T spawn `rdphost`. Once VMManager polls, `OnVmManagerChanged` re-runs `UpdatePlaceholderAndClient` and we naturally fall through to the right branch (VM running → spawn; VM stopped → state placeholder; VM truly missing → `(missing VM)` placeholder).
-- `UpdateVmTabHeader` has the matching three-way branch: real `elementName` → `Loading...` → `(missing VM)`.
-
-**Trap 2 — Cold-start popup-rect race.** If `OnVmManagerChanged` ends up spawning `rdphost` for a restored VM tab that is currently inactive (page unmounted), `StartConnection`'s `ComputeBorderScreenRect` fails (Border has no measured size off-tree) and falls back to `(window_x, window_y+32, 1024x768)`. The popup gets shown at that fallback rect by `OnConnected`'s show path (well, only if `m_wantsVisible` is true — but `m_wantsVisible` may flip to true mid-flight). When the user later activates the tab, `MainWindow::OnTabSelectionChanged` mounts the page and calls `VmTabPage::ShowPopup` synchronously — WinUI's layout pass that gives Border its real size hasn't run yet in the same call stack, so calling `m_client->Show()` here would surface the popup at the stale fallback rect. Visible flash before the eventual reposition.
-
-The fix is a `m_deferredShow` latch in `VmTabPage`:
-- `ShowPopup` pins FIRST via `ComputeBorderScreenRect` + `UpdateRdphostBounds`, and only calls `m_client->Show()` on success. If the Border isn't measured yet, it sets `m_deferredShow = true` and leaves the popup hidden.
-- `OnLoaded` (fires once after the first layout pass mounted this page) and `OnRdpHostSizeChanged` (fires when the Border goes `0 → real` on a subsequent re-mount) both check the latch: if `m_wantsVisible && m_connected && m_deferredShow`, do `UpdateRdphostBounds → Show → Focus → clear m_deferredShow`.
-- `HidePopup` and `TearDownClient` also clear `m_deferredShow` so a stale latch can't surface a popup behind the user's back if they navigate away or the VM tears down mid-defer.
-
-Touching `ShowPopup` requires also touching `OnLoaded`, `OnRdpHostSizeChanged`, `HidePopup`, and `TearDownClient` — they share the latch.
-
-## XAML window layout
+The control leaks handles and memory each time it is used. VMPlex, the predecessor, hosted it in-process, and the leak stayed until the program closed. Here it ends with the tab. **Don't move the control back into `hyprv.exe`.**
 
 ```
-MainWindow (Window)
-└── Grid (2 rows)
-    ├── Row 0 (Height="Auto")  ← Tab strip
-    │   └── TabView
-    │       ├── TabStripHeader: hamburger button (toggles rail)
-    │       ├── TabStripFooter: drag region + info button + settings + caption-reserve
-    │       └── TabViewItems (per VM; .Content is empty — see Row 1)
-    │
-    └── Row 1 (Height="*")  ← Content area
-        └── Grid (5 columns: rail | splitter | tabContentHost | splitter | flyout)
-            ├── Col 0: leftRail Border (Virtual Machines + Remote Hosts Expanders)
-            ├── Col 1: railSplitter (6 DIP, hover pill via railSplitterHint)
-            ├── Col 2: tabContentHost (ContentControl — receives active page)
-            ├── Col 3: flyoutSplitter
-            └── Col 4: infoFlyout Border (Properties + Memory + Network + Storage + Notes + Performance + Snapshots Expanders)
+hyprv.exe                                   hyprv-rdphost.exe (one per session)
+┌──────────────────────────────┐            ┌────────────────────────────┐
+│ Workspace (a window)         │   named    │ popup window (WS_POPUP)    │
+│  └ VmTab / RemoteTab         │   pipe     │  └ AtlAxWin                │
+│     └ Surface ── RdpClient ──┼────────────┼──   └ mstscax control      │
+└──────────────────────────────┘            └────────────────────────────┘
+        the popup is owned by the window and placed over its content area
 ```
 
-Four tab content types live in `tabContentHost.Content` at different times:
+### The popup
 
-- **`VmTabPage`** — per-VM session content. Minimal Grid: transparent `<Border x:Name="rdpHost">` (the cross-process popup paints over its screen rect) + a `<Grid x:Name="placeholderRoot">` overlay (collapsed by default) shown when the VM isn't connectable. `placeholderRoot.Background="Transparent"` so the window's backdrop bleeds through — the previous `ApplicationPageBackgroundThemeBrush` was opaque and theme-mismatched.
-- **`RemoteHostTabPage`** — per-saved-host generic RDP session (see "Remote Hosts" below). A leaner sibling of `VmTabPage` sharing the same rdpHost popup / positioning / connect-error machinery, minus the Hyper-V state/poll/enhanced logic.
-- **`WelcomePage`** — per-host portal (today, always the local host). Top bar (filter pill), Recents pills, sortable All-VMs table (with a right-aligned `New VM` header action), and a sortable Remote Hosts table below it (right-aligned `Add remote host` action). While we wait for the first VMManager snapshot, the table is collapsed and a centered `welcomeLoadingOverlay` (48 DIP ProgressRing + "Loading VMs…") is shown.
-- **`AppSettingsPage`** — singleton tab (deduped via `MainWindow::OpenAppSettingsTab`). Left nav + search + form sections (General, Appearance, Confirmations, Logging). Instant-apply; restart-required banner for appearance changes that need a fresh process.
+The host's window is a top-level popup, not a child window. hyprv makes its own window the popup's owner, so the popup stacks above it and minimizes with it, and keeps it over the tab's content area in physical pixels.
 
-The rail and flyout are MainWindow-level so they're shared across tabs (one rail per window, not one per tab). Tab tear-away (shipped — gotchas #44–48) spawns a new MainWindow with its own rail/flyout; a moved `TabViewItem` re-parents intact (the page + its rdphost child survive) and `AdoptMovedTab` re-wires it to the new window. Tabs discriminate via `TabViewItem.Tag().try_as<...>()`; the per-tab-type loops in `MainWindow` (`OnTabSelectionChanged`, `CloseTabItem`, `OnVmManagerChanged`, `PersistOpenTabs`, `RestoreOpenTabs`, `Push/PopPopupSuppression`) all use this idiom — adding a tab type (as Remote Hosts did) means one branch in each. Multiple windows are kept alive by `ui/WindowManager` + made consistent by multicast `VMManager` callbacks; only the `m_isPrimary` window persists geometry/open-tabs.
+`Surface` (`crates/hyprv/src/session.rs`) does this for both kinds of session tab. `Workspace::place_sessions` gives each tab its window, area and DPI; `Surface::sync` turns that into the popup's owner, position and visibility. Three consequences:
 
-## Remote Hosts (generic RDP)
+- **Whatever hyprv draws in its own window is under the guest.** Dialogs are therefore real top-level windows (`dialogs.rs`) and context menus are Win32 menus (`menus.rs`). A dialog also disables the popups of the window it blocks.
+- **The popup is exactly as large as the session** and centered. It follows the size the control reports (gotcha #1).
+- **Calls to the popup are asynchronous**, because a synchronous one would let messages re-enter GPUI. `Popup::focus` is the exception and has its own rules (see its comment). It attaches the two input queues, which cross-process focus needs.
 
-Saved physical machines the user RDPs into directly (generic RDP on `:3389`) — distinct from remote *Hyper-V management* (a future Tier-3 feature). The whole point is that the existing rdphost / popup / focus / popup-suppression / tab-persistence / connect-error stack generalises with minimal new plumbing.
+### Life of a session
 
-- **Connect path:** `RemoteHostTabPage` drives `RdpHostClient::Connect(server, domain, username)` → `P2C::Connect` → the child's `RdpHost::OnConnect`. `OnConnect` reuses the generic mstscax setup from `OnConnectLocalVm` (color/desktop/SmartSizing/KeyboardHook/audio/redirect/DPI) and drops the VMBus-console bits (PCB, `AuthenticationServiceClass`, port 2179, `NegotiateSecurityLayer=FALSE`, `EnableFrameBufferRedirection`). See gotcha #43.
-- **Credentials = prompt every time.** NO password is stored or sent. `EnableCredSspSupport` + `PromptForCredsOnClient` make mstscax show its own NLA credential prompt; we deliberately don't pre-set `put_UserName`/`put_Domain` (that triggers a failed incomplete-credential attempt → "The logon attempt failed" before the prompt). Windows' own `TERMSRV/<host>` store remembers the username for later connects. The username rides a v3 wire field (`RdpOptions.userByteLen`).
-- **Persistence:** a `remoteHosts` array in `settings.json` of `RemoteHost { name, address, username, domain, port, rdp }` (no password). Address is the case-insensitive key + the `OpenTab` identifier (`type="rdp"`). On launch a restored remote tab does NOT auto-connect — it shows an idle "Connect" placeholder (`OpenRemoteHostTab(addr, autoConnect=false)` from `RestoreOpenTabs`) so startup doesn't fire a credential prompt per saved host.
-- **Surfaces:** the welcome-page Remote Hosts table (sortable, double-click to connect, single-click selects), the rail `remoteHostsExpander` (a `ListView` for native selection matching the VM rail), the add/edit `RemoteHostDialog`, the welcome RECENT row (remote opens ride the `RecentKind::Remote` discriminator), and the shared `VmTileFactory::BuildRemoteHostContextMenu` (Connect/Edit/Forget).
+1. `session::start` runs `RdpClient::spawn` in the background. It creates the pipe, starts the host suspended, puts it into a job object and resumes it, then does the handshake, which ends with the popup's `HWND`.
+2. hyprv sets the popup's owner and position and sends `Connect` or `ConnectLocalVm`. The popup must have its final size by then.
+3. Events arrive on the `rdp-events` thread and reach the tab through a channel. On `Connected` the popup is shown and gets the focus.
+4. `Surface::stop` drops the client. A thread sends `Shutdown`, waits up to 2 s and terminates the host if it's still there. When hyprv exits it gives its hosts the same 2 s.
 
-## IPC
+Each start and stop raises the surface's `epoch`, so events of an earlier host are dropped. The job object is kill-on-close: however hyprv ends, no host survives it.
 
-See `docs/IPC.md` for the wire format. Briefly:
-- One named pipe per child: `\\.\pipe\hyprv-rdp-<guid>`.
-- 8-byte header (`type`, `payloadSize`) + variable payload.
-- P2C (parent→child) values 0-127; C2P (child→parent) values 128-255.
-- All structs in `src/shared/RdpIpc.h` are `#pragma pack(push, 1)` + `static_assert` on size to catch wire-protocol drift.
+`VmTab` (`vm_tab.rs`) decides *when* to do this: connecting while the VM still starts, reconnecting after a guest restart, and changing between basic and enhanced sessions. The reasons are in gotchas #41, #42, #55 and #57.
+
+## Windows and tabs
+
+`Workspace` (`workspace.rs`) is a window: tabs in the title bar, the rail (`rail.rs`) on the left, the info panel (`flyout.rs`) on the right. Rail and panel belong to the window, not to a tab.
+
+`Tab` (`tabs.rs`) is an enum of the four kinds: `Welcome`, `Vm`, `Remote` and `Settings`. A new kind is a variant there plus an opener in `workspace.rs`; the compiler finds the rest.
+
+- **A dragged tab is decided on release.** On a window's tab strip it moves there; anywhere else, window bodies and guests included, it gets a window of its own. No window appears during the drag. A window's only tab doesn't tear out.
+- **A moved tab keeps its session.** `adopt` changes the popup's owner before the old window can close, because destroying an owner destroys its popup.
+- **Pages never store a `Window` or an `HWND`**, since a tab can change windows.
+- **Only the first window is saved and restored** (position, panels, tabs).
+- Closing the last session tab opens a welcome tab. Closing the last tab of another kind closes the window.
+- There is one settings tab per window. Welcome tabs can repeat.
+
+At startup, restored VM tabs open before Hyper-V has answered. A VM that isn't in the list yet is "Loading…", not missing: `has_first_snapshot()` tells the two apart. Restored remote hosts wait for a click, or each would ask for a password.
+
+## Remote hosts
+
+A saved machine reached by plain RDP. `RemoteTab` uses the same `Surface` and host as a VM, without the Hyper-V parts; gotcha #43 has the differences. The password is asked for every time and never stored. The address is the key, compared without case.
+
+This is not remote *Hyper-V management*, which doesn't exist yet.
+
+## Hyper-V
+
+`VmManager` (`crates/hyprv-core/src/vm/`) is the only way to Hyper-V. `wmi.rs` below it wraps WMI: `Scope`, `Object`, typed `get` and `set`, and methods. There are no generated classes. All of it runs in COM's multithreaded apartment, so objects can be used from any background thread.
+
+**Reading.** `vm/poll.rs` polls every second and publishes a list of plain `VirtualMachine` values (`model.rs`).
+
+- An idle poll reads the summary only; the configuration follows every 5 s or after a change.
+- A subscription to `Msvm_ComputerSystem` changes brings the next poll forward.
+- Guest IP addresses and key-value data come from a separate thread, because Hyper-V asks each guest in turn and can take over a second for each.
+- A failed or doubtful answer never removes a VM from the list, since that would close its tab (gotcha #54).
+
+**Writing.** Every edit does the same things:
+
+1. Get the live settings object (`realized_vssd` or `component`).
+2. Set the values and turn the object into XML (`cim_xml`).
+3. Call the method and follow its job (`finish`).
+4. **Read the value back** (`confirm`), because Hyper-V can report success and apply nothing.
+5. `kick_poll`, so that the list catches up.
+
+A changing call is never repeated. If Hyper-V drops out in the middle, the result is `OutcomeUnknown`: it may have worked, so nothing is rolled back and the user is told to check.
+
+Long operations (state changes, snapshots) return once accepted. A thread follows the job, and `mark_pending` shows the VM as busy meanwhile. Later failures arrive as `VmEvent::Error`.
+
+**What is allowed when** is decided in two places: `vm_menu` (`menus.rs`) for actions, and `Gates` (`vm_settings/form.rs`) for settings.
+
+### The VM settings dialog
+
+`Form` holds everything the dialog edits, once as loaded and once as edited. `vm_settings/changes.rs` compares the two and returns a list of `Change`s. Save, the section markers and the applying all use that list, so a new field is a `Form` field plus a `Change`. SCSI controllers are the exception: they change at once, because a new drive needs a real controller to point at.
 
 ## Settings
 
-`src/app/settings/Settings.{h,cpp}`. Process-wide singleton, lazy ctor reads `%LOCALAPPDATA%\hyprv\settings.json` via `Windows::Data::Json`, populates struct fields, spawns a background save thread.
+`settings.rs` keeps `%LOCALAPPDATA%\hyprv\settings.json` in memory and saves 500 ms after a change, through a temporary file and a rename. Keys it doesn't know are kept. A file it can't read is copied aside before it is overwritten.
 
-Save flow:
-- Setter mutates the in-memory state under `m_lock`, sets `m_dirty = true`, notifies `m_saveCv`.
-- Save thread wakes on first dirty, waits up to 500ms (debounce — splitter drags coalesce into one disk write), then writes the file atomically via temp + `ReplaceFileW`.
-- On shutdown the dtor signals + joins the thread + flushes any unflushed dirty.
+| Section | Holds |
+|---|---|
+| `diagnostics` | `loggingEnabled` |
+| `general` | `keepHomeTabOpen`, `restoreOpenTabs` |
+| `debugger` | whether "Launch debugger" is offered, and the program |
+| `window` | position, size, and the panels' width and visibility |
+| `openTabs`, `selectedTabIndex` | `{type, identifier}`; the types are `welcome`, `vm`, `rdp` and `settings` |
+| `appearance` | theme, backdrop, and an intensity for each backdrop |
+| `rdpDefaults` | connection options of every VM without its own |
+| `confirmations` | only what the user changed |
+| `vmPrefs` | per VM: enhanced session on or off, whether it was ever available, its own RDP options, its debugger |
+| `remoteHosts` | name, address, user name, domain, port, RDP options. Never a password |
+| `recents` | what the welcome page offers first |
 
-JSON output is hand-formatted (not `Stringify()`) so the file is human-editable.
+- **Confirmations.** Every action that needs one goes through `dialogs::confirm_and_act` with a key. Actions that lose nothing are off by default. An unknown key asks: an extra dialog beats a silent loss. A new key also needs a row on the settings page.
+- **Enhanced sessions.** The preference can only turn them off; the guest must offer them as well. "Ever available" only goes from no to yes, so a VM at its boot screen doesn't lose the menu item.
+- **Connection options** go through several steps to the control; gotcha #15 lists them.
+- **Settings apply at once.** There is no Save button and no restart.
 
-### Schema sections
+## Appearance
 
-- `diagnostics.loggingEnabled` — file-logger gate (default `true` in Debug, `false` in Release).
-- `window` — position / size / rail width / flyout width / rail visible / flyout visible. `x`/`y` use `INT_MIN` as "never persisted" so we can tell first-launch from "persisted at origin".
-- `openTabs` + `selectedTabIndex` — tab-strip restore. Tab types: `welcome` (identifier = host name, today always `local`), `vm` (identifier = VM GUID), `settings` (identifier = `app`).
-- `recents` — MRU VM list (capped at 10), each entry is `{guid, lastOpened}`. Drives the welcome page Recents pills.
-- `appearance` — backdrop (`mica` / `acrylic`), theme (`system` / `light` / `dark` / `black`), per-backdrop tint opacities (`micaTintOpacity`, `acrylicTintOpacity`, both 0..1).
-- `confirmations` — sparse map of `{actionKey: bool}` overriding `DefaultConfirmationEnabled` per key. Only entries the user has explicitly toggled persist. Missing keys read from the defaults switch.
-- `vmPrefs` — sparse map keyed by VM GUID. Each entry holds three optional fields: `enhancedSession` (the user's persisted enhanced-mode preference for this VM, default `true`), `enhancedSessionSupported` (sticky-true observation — recorded once we've ever seen the VM run with enhanced available; never written `false` so a transient "no LIS" report doesn't grey the toggle), and `rdpOptions` (per-VM Remote Desktop override; see RDP options section below).
-- `rdpDefaults` — app-wide Remote Desktop defaults: audio mode (Redirect / PlayOnServer / None), redirection bools (clipboard, drives, devices, smart cards, ports, audio capture), color depth, initial desktop W/H (basic-session only), and display-scale override (`dpiScaleOverridePercent`, 0 = Auto). Applied to any VM whose `vmPrefs.<guid>.rdpOptions` is absent. See the dedicated RDP options section below for the load/apply story.
+`theme.rs` owns the colors and the backdrop. Windows draws Mica or Acrylic behind the window (Windows 11 22H2 and later) and the root of each window paints one translucent layer over it. The intensity slider changes that layer's opacity. Pages paint no background of their own. "Black" is the same layer in near-black with a minimum opacity, not a missing backdrop.
 
-### Confirmations
+Text is 12px and rows are 26px tall (`ui.rs`). Keep it that dense.
 
-Every destructive action funnels through `hyprv::app::ui::ConfirmAndAct(weakWindow, actionKey, title, body, primaryText, action)` in `src/app/ui/ConfirmDialog.{h,cpp}`. The helper:
-1. Looks up `Settings::ConfirmationEnabled(actionKey)`. If `false`, runs `action` immediately (no dialog, no popup suppression) and logs the bypass.
-2. Otherwise opens a `ContentDialog` with `DefaultButton=Close` (Enter dismisses) and `RequestedTheme = parent's ActualTheme()` (`ContentDialog`s in WinUI 3 don't inherit theme from the visual tree automatically).
-3. Wraps the `ShowAsync` in a `PopupSuppressionScope` so the rdphost popup doesn't paint over the dialog.
+## Log
 
-Default policy in `Settings::DefaultConfirmationEnabled`: ON for irreversible / data-losing actions (`reset`, `turnOff`, `restart`, `shutdown`, `deleteVm`, `deleteSnapshot`, `deleteSnapshotSubtree`, `applySnapshot`, `revertToLastSnapshot`); OFF for reversible / no-work-lost actions (`save`, `pause`, `startResume`, `takeSnapshot`, `toggleEnhancedSession`). Unknown keys default `true` so a misspelled key surfaces as an extra dialog rather than a silent destructive action.
+`hyprv.log` is next to `settings.json` and starts over with each launch. Other programs can read it while hyprv runs. It holds both processes: a session host sends its lines over the pipe, and they appear as `[rdphost <VM> pid=N]`.
 
-The App Settings page renders this as a flat checkbox list (no per-row hints, no toggle chrome). Labels and order match the right-click VM context menu so the cross-reference is unambiguous.
+## Threads
 
-### Window geometry restore ordering
+| Thread | Does |
+|---|---|
+| main | GPUI. Never blocks; Hyper-V calls go through `app::act` or `background_spawn` |
+| `vm-poll`, `vm-events`, `vm-guests` | the poll, the change subscription, what guests report |
+| `vm-operation` | follows one long operation |
+| `rdp-events` | reads one session host's pipe |
+| settings saver | writes `settings.json` |
 
-`MainWindow::OnActivated` must run its setup in this exact order:
+In `hyprv-rdphost.exe` the control lives on the main thread. One thread reads the pipe and posts requests to it, another writes. The control raises events inside nested window callbacks, where a blocking write would deadlock.
 
-1. `ResolveWindowHwnd()` — fetch the HWND via `IWindowNative`.
-2. `ApplyPersistedGeometry()` — `SetWindowPos` to the rect loaded from `Settings`.
-3. `AttachWindowSubclass()` — install the subclass that forwards `WM_WINDOWPOSCHANGED` to `PersistGeometry`.
-4. `ExtendIntoTitleBar()` — Mica + title-bar customisation.
+## Packaging
 
-Reordering 2 and 3 is a silent footgun. `PersistGeometry` calls `Settings::SetWindowGeometry`, which **synchronously** rewrites `m_window` in-memory before the debounced save thread writes anything to disk. If the subclass is live during WinUI's startup layout pass, the first few `WM_WINDOWPOSCHANGED` events for the OS-default window placement get persisted on top of the cache we just loaded — and `ApplyPersistedGeometry` then "restores" to the OS-default values. Visible symptom: every launch the window comes up at the wrong spot, but `settings.json` *looks* correct because the user moves it back and the last move wins.
-
-## Theme / appearance
-
-`MainWindow::ApplyAppearance()` is the single owner. Called on launch from `OnActivated` and from `AppSettingsPage` whenever the user changes any appearance setting.
-
-Three knobs in `Settings::AppearancePref()`:
-- **Backdrop**: `Mica` or `Acrylic`. (A previous `None` option was removed — clearing `SystemBackdrop` left the root surface to show whatever brush WinUI picked and didn't theme cleanly.)
-- **Theme**: `System` / `Light` / `Dark` / `Black`.
-- **Tint opacity**: per-backdrop (`micaTintOpacity`, `acrylicTintOpacity`), 0..1.
-
-### Why we manage backdrop *controllers* directly
-
-The built-in `MicaBackdrop` / `DesktopAcrylicBackdrop` wrapper types don't expose `IsInputActive` (so Acrylic falls back to a solid fill when the window deactivates) and don't surface `TintOpacity` (no live intensity slider). `ApplyAppearance` tears down any prior `MicaController` / `DesktopAcrylicController` + `SystemBackdropConfiguration`, then creates a fresh pair for the current backdrop:
-
-```cpp
-m_backdropConfig = SystemBackdropConfiguration{};
-m_backdropConfig.IsInputActive(true);                   // Acrylic stays vibrant on deactivation
-m_backdropConfig.Theme(isDark ? Dark : Light);
-m_acrylicController = DesktopAcrylicController{};
-m_acrylicController.TintColor(tintColor);               // RGB(8,8,8) in Black mode
-m_acrylicController.LuminosityOpacity(luminosity);      // 1.0 in Black, 0.96 dark, 0.85 light
-m_acrylicController.TintOpacity(acrylicTintOpacity);    // user-controllable
-m_acrylicController.SetSystemBackdropConfiguration(m_backdropConfig);
-m_acrylicController.AddSystemBackdropTarget(target);
-```
-
-`UpdateBackdropTintOpacity(double)` is a fast path used by the slider's `ValueChanged` so a drag updates `TintOpacity` on the existing controller without a full teardown / rebuild.
-
-### Black mode
-
-Not a backdrop-off case. `useBlackTint = (theme == Black)` flips the tint to `RGB(8,8,8)` and pins `LuminosityOpacity=1.0` on the active controller — the backdrop is still active, just with a near-black tint and no wallpaper luminosity passthrough. Result: Black mode stacks with the user's intensity slider, so OLED-friendly opaque black is `TintOpacity=1.0` (still using the backdrop) without disabling it entirely. Pure 0,0,0 was tried and produces a flat-grey result because the acrylic blend math gives no luminosity to mix; near-black grey actually renders darker overall.
-
-### Theme cascade
-
-`RequestedTheme` on `Content()` cascades live for `{ThemeResource Foo}` references in Styles. Existing controls re-resolve on the next layout pass. **Already-resolved `StaticResource` lookups and code-cached brushes don't repaint** — this is why the AppSettingsPage shows a restart-required banner after appearance changes that need a fresh process for the full effect (especially backdrop swaps).
-
-### Popup chrome
-
-WinUI 3 popups don't inherit the window's `SystemBackdrop` automatically. Two categories:
-
-- **`MenuFlyout` (and `FlyoutBase` subclasses)**: take a `SystemBackdrop` directly. Applied per-flyout via `hyprv::app::ui::PopupBackdrop::ApplyTo(menu)` (`src/app/ui/PopupBackdrop.{h,cpp}`) — `PopupBackdropFor()` returns a fresh `MicaBackdrop` or `DesktopAcrylicBackdrop` instance matching the user's choice (the built-in wrappers are fine here — we don't need `IsInputActive`/`TintOpacity` per-flyout). Set inside a `try`/`catch` since the property isn't available on every SDK build.
-- **`ContentDialog` and `ComboBox` dropdowns**: don't expose `SystemBackdrop` in WindowsAppSDK 2.1 at all. They paint with theme brushes (`ContentDialogBackground`, `ComboBoxDropDownBackground`). In Black mode we override those keys to opaque near-black (RGB 8,8,8) via `Application.Current.Resources.Insert` so dialogs and dropdowns match the window's near-black look. In other themes the framework defaults apply.
-
-On top of the menu's backdrop, in Dark + Black modes we also paint a translucent `MenuFlyoutPresenterBackground` overlay (alpha 0xA0 over the dark/black tint) so the menu chrome reads consistent with the window's tint instead of looking like a flat block over Mica. In Light / System (resolves-light) modes we clear the override and the framework default applies.
-
-### Caption buttons
-
-The OS draws min/max/close — XAML doesn't reach those pixels. `AppWindow.TitleBar.{ButtonForegroundColor, ButtonHoverBackgroundColor, …}` is set per-theme so the glyphs remain legible against the window's actual tint.
-
-### Restart-required banner
-
-Some appearance changes only fully apply on a fresh process — backdrop swaps + theme cascades through cached `StaticResource` lookups. `AppSettingsPage::SetRestartRequired(true)` arms an InfoBar with a "Restart now" action button. The button launches a new `hyprv.exe` and calls `Application::Current().Exit()`. Without the banner, the user has to figure out to relaunch on their own.
-
-## Logging
-
-`HyprvAppLog` (defined in `src/app/MainWindow.xaml.cpp`) is the single sink. Gated by `Settings::LoggingEnabled()`. Opens `%LOCALAPPDATA%\hyprv\hyprv.log` lazily via `_wfsopen(..., L"w", _SH_DENYWR)` so external readers can tail it.
-
-The rdphost child has its own `HyprvLog` (in `src/rdphost/main.cpp`) that:
-- Before handshake: routes to `OutputDebugStringW` (debugger only).
-- After `HwndReady` + `StartReceiveLoop`: sends `C2P::LogLine` frames over IPC. The parent's `RdpHostClient::DispatchEvent` decodes the UTF-8 payload and calls `HyprvAppLog` with a `[rdphost <VMNAME> pid=N]` prefix. The VM label is set by `VmTabPage::StartConnection` via `RdpHostClient::SetLogLabel`.
-
-End result: single unified log file with both processes' output interleaved, identifiable by prefix.
-
-## VM model + WMI
-
-`src/app/vm/VirtualMachine.h` is the in-memory shape. `VMManager` polls Hyper-V every second from a background thread (using its own COM apartment — main-thread proxies don't survive cross-apartment calls):
-- `Msvm_SummaryInformation::GetSummaryInformation` — counters + snapshots
-- `Msvm_ComputerSystem` — state, enhanced-mode availability
-- `Msvm_VirtualSystemSettingData` — VM config + snapshot tree
-- `Msvm_MemorySettingData` — dynamic-memory min/max
-- `Msvm_GuestNetworkAdapterConfiguration` — guest IPs
-- `Win32_PerfFormattedData_BalancerStats_HyperVDynamicMemoryVM` (root\cimv2) — memory pressure %
-- ... and several more (see `VMManager::UpdateAll`)
-
-WMI subscriptions on `Msvm_ComputerSystem` instance-change events nudge the poll thread for faster transitions (state changes don't have to wait the full 1s).
-
-UI subscribes via `VMManager::SetOnChanged` — the callback fires on the WMI worker thread; consumers marshal to the UI dispatcher.
-
-### Generated typed wrappers
-
-`src/app/wmi/generated/HyperV.h` is the codegen output of `src/app/wmi/gen/gen-hyperv-h.ps1`. Each class listed in `gen/hyperv.json` becomes a strongly-typed struct deriving from `WmiObject`, with property accessors (`VirtualQuantity()`, `Reservation()`) and method wrappers (`ModifyResourceSettings(std::vector<std::wstring>)`). Regenerate by running the script in a PowerShell terminal connected to a host that has the schema installed (i.e. any Hyper-V-enabled Windows machine).
-
-To add a class: add its `Msvm_*` name to `hyperv.json`, re-run `gen-hyperv-h.ps1`, commit the resulting `HyperV.h` diff.
-
-### Edit path (writes)
-
-`VMManager` exposes `RenameVM`, `SetNotes`, `SetMemoryConfig`, `SetProcessorConfig`, `SetIntegrationServiceEnabled`, etc. Each:
-
-1. Resolves the target SettingData via `FindRealizedVssd` + `GetAssociated` (the Realized VSSD's `InstanceID` is `Microsoft:<guid>`).
-2. Mutates fields via the generated typed setters.
-3. Serializes to WMI DTD 2.0 XML via `WmiObject::GetCimXml()` (uses `IWbemObjectTextSrc` format ID 2 — what `Set-VMProcessor` sends on the wire; MOF text is rejected with CIM 32773).
-4. Calls `Msvm_VirtualSystemManagementService::ModifySystemSettings` (for VSSD-level edits like Name/Notes and Firmware/Secure Boot) or `ModifyResourceSettings` (for associated SettingData like memory/processor/integration services).
-5. Waits on the returned `Msvm_ConcreteJob` via `WaitForJob` if `ReturnValue == 4096` (async job).
-6. On success, calls `KickPoll()` to wake the poller for an immediate cache refresh.
-
-The settings dialog batches edits and calls `KickPollAndWait(15000)` once at the end so reopening the dialog reflects the new values rather than the pre-edit cached snapshot. The dialog itself runs the whole flow as a `fire_and_forget` coroutine with a `ContentDialogButtonClickEventArgs::GetDeferral()` keeping the dialog open and a "Saving..." `ProgressRing` overlay animating during the cache wait (the wait happens on a thread-pool thread so the UI dispatcher can paint the spinner; the WMI Set calls themselves stay on the UI thread because the `IWbemServices` proxy is apartment-bound).
-
-Edit operations are gated to strict `VmState::Off` for processor count and memory startup — Hyper-V silently rejects these on Saved VMs (the modify job completes with no error but no change applies). The same silent-no-op trap bit Secure Boot for a different reason: `VMManager::SetSecureBoot` (Firmware section, Gen 2 only, VM-Off gated) writes `Msvm_VirtualSystemSettingData.SecureBootEnabled` + `SecureBootTemplateId`, and **the template must be a bare GUID** (`1734c6e8-…`, no braces). A braced value makes the whole `ModifySystemSettings` return `4096` with a clean job that applies nothing — toggle "saves" but Secure Boot never changes. `SetSecureBoot` strips braces at the write boundary; see CLAUDE.md gotcha #16.
-
-DVD media (Storage section) is the one edit path that uses all three resource verbs: `VMManager::SetDvdMedia` mounts an ISO with `AddResourceSettings` (cloning the default `Virtual CD/DVD Disk` template), changes one with `ModifyResourceSettings`, and ejects with `RemoveResourceSettings`. Because an empty drive has no media object, mount=Add / change=Modify / eject=Remove (clearing `HostResource` is rejected). The generated `Remove*` wrappers are still ReferenceArray TODO stubs, so eject invokes the method by hand via `WmiObject::SetReferenceArray` (a SAFEARRAY-of-BSTR object-path setter added for exactly this). That `SetReferenceArray` + manual-invoke pattern is the template for the still-unwired NIC add/remove. See CLAUDE.md gotcha #18.
-
-### Per-VM preferences (out-of-band of WMI)
-
-Some bits of per-VM state don't live in Hyper-V at all — they're hyprv's own preferences for how to treat the VM. Today there are two: the user's enhanced-session preference (opt-out of enhanced mode for a specific VM even when Hyper-V reports it as available), and the per-VM RDP options override.
-
-Lives in `Settings::m_vmPrefs` (sparse map keyed by VM GUID). Three optional fields per entry:
-- `enhancedSession` — the user's persisted ON/OFF choice. Default `true`. `StartConnection` uses `enhancedSessionAvailable AND enhancedSession`, so pref-on for a guest that can't do enhanced is a no-op rather than a broken session.
-- `enhancedSessionSupported` — sticky-true observation. Recorded once we've ever seen the VM run with enhanced available. Lets the context menu correctly gate the toggle when the VM is currently off (Hyper-V only reports `EnhancedSessionModeState` while the VM is running with LIS up).
-- `rdpOptions` — per-VM override of the app-wide `rdpDefaults`. Absent (nullopt) means "use app defaults"; present means the user has explicitly customized this VM and we persist the full snapshot. See the dedicated RDP options section below.
-
-`MainWindow::OnVmManagerChanged` iterates the latest snapshot and calls `Settings::ObserveEnhancedSupport(guid)` for each VM that currently reports `enhancedSessionAvailable=true`. The observation is sticky-true: we never write a `false` from this path, so a transient "no LIS at boot screen" snapshot doesn't grey out the toggle for a capable VM.
-
-### RDP options: a four-touchpoint pipeline
-
-User-facing Remote Desktop knobs flow through four coordinated pieces of code; editing one without the others produces a "settings save fine, but nothing happens" bug. Adding a new knob requires all four edits.
-
-1. **Storage** — `Settings::RdpOptions` struct + `RdpDefaults()` / `SetRdpDefaults()` + per-VM `SetRdpOptionsOverride(guid)` / `ClearRdpOptionsOverride(guid)`. Hot accessor `RdpOptionsFor(guid)` returns override-if-present, defaults otherwise. JSON load (`RdpOptionsFromJson`) + JSON save (the `writeRdpOptsBody` closure in `SaveLocked`) — keep the field list in lock-step across both. The Settings struct uses its own `AudioMode` enum deliberately separate from `hyprv::ipc::AudioMode` so Settings.h doesn't pull in `RdpIpc.h`; the values are aligned so the wire cast is a no-op.
-2. **UI surfaces** — App Settings "Remote Desktop" section (`AppSettingsPage.xaml.cpp`, code-built section using the existing `MakeComboRow` / `MakeCheckRow` helpers, instant-apply on every control change) and VmSettingsDialog "Remote Desktop" section (`VmSettingsDialog.xaml` for the XAML controls, `LoadFromVm` / `OnPrimaryButtonClick` for the diff-against-snapshot apply with "Use app defaults" toggle).
-3. **Wire prep** — `VmTabPage::StartConnection` calls `Settings::RdpOptionsFor(m_vmGuid)` and copies the values into `hyprv::ipc::RdpOptions` for the `ConnectLocalVm` IPC frame. Redirection bools OR into `opts.flags` via the `RdpFlags` bitmask; audio mode casts through to `opts.audioMode`; numeric fields pass straight.
-4. **Wire apply** — `RdpHost::OnConnectLocalVm` (in `src/rdphost/RdpHost.cpp`) calls the matching `IMsRdpClientAdvancedSettings::put_*` methods on the mstscax COM proxy. Audio mode → `put_AudioRedirectionMode(UINT)`; clipboard / drives / printers / ports / smart cards → matching `put_Redirect*(VARIANT_BOOL)`; audio capture → `adv7->put_AudioCaptureRedirectionMode(VARIANT_BOOL)`. **Without this step, the wire field is silently dropped** — we shipped per-VM RDP options once and they were observably useless because only `colorDepth` / `desktopWidth` / `desktopHeight` had `put_*` calls.
-
-Effective-options resolution is a single `RdpOptionsFor(guid)` lookup; the apply order is wire-then-`put_*`. Live sessions don't auto-reconnect on Settings changes — the new values land on the next `Connect()`. Both UI intros document the "close and reopen to refresh" workflow.
-
-**Two knobs break the simple four-touchpoint shape (v13):**
-- **Display scale** (`dpiScaleOverridePercent`, 0 = Auto = follow host DPI) is applied in a *fifth* place beyond connect: `VmTabPage::UpdateRdphostBounds`' enhanced fit-to-window resize passes a DPI to `UpdateSessionDisplaySettings` on every window resize, which would otherwise snap the guest back to host DPI. `VmTabPage` caches `m_dpiOverridePercent` and honors it in both `StartConnection` and the resize path. A scale-ish knob wired only at connect appears to work until the first resize.
-- **Initial size** (`initialDesktopWidth/Height`) only affects *basic* sessions — enhanced sessions renegotiate to fit the tab window — so it's surfaced with an "applies to basic sessions" hint and needs no resize-path work. See CLAUDE.md gotcha #15.
-
-### Context menu state gating
-
-`hyprv::app::ui::BuildVmContextMenu` derives a single VM-state snapshot at the top and passes per-item `enabled` flags through the `addItem` helper. Mapping reflects what Hyper-V will actually accept (or what the operation does):
-
-- Power: `Start/Resume` only from stable not-running (Off / Saved / Paused); `Pause` / `Save` / `Restart` / `Shut down` from Running; `Reset` / `Turn off` from Running OR Paused; `Delete VM` from Off only.
-- Session: `Enhanced session` toggle enabled when `supports = (running ? enhancedSessionAvailable : EnhancedSessionEverSupported)`. `Send Ctrl+Alt+Del` / `Type clipboard` enabled when Running AND NOT in enhanced mode — an enhanced RDP session intercepts the synthesized `Msvm_Keyboard` input on its way through, so only basic mode passes it to the guest.
-- Snapshots: `Take snapshot` enabled when VM exists + not transitioning; `Revert to last snapshot` additionally requires `!snapshots.empty()`.
-
-The toggle item's `IsChecked` AND the send-keys items' `IsEnabled` get refreshed in `menu.Opening` so a cached `ContextFlyout` instance stays in sync with `Settings` and live state on every right-click (state-gated power items ride on the ~1 s VMManager poll and don't need this path).
-
-## Threading rules
-
-- **UI thread**: XAML touches only. Never block.
-- **WMI poll thread**: lives in `VMManager`. Its own MTA COM apartment. Don't share WmiScope proxies across threads.
-- **RdpHostClient rx thread**: per-client. All IPC callbacks fire here. Marshal to UI via `m_uiQueue.TryEnqueue` before touching XAML or `m_client` state from the UI's perspective.
-- **Save thread (Settings)**: blocks on a condvar, wakes for debounced writes.
-
-Lambdas that need to outlive their setup capture `winrt::weak_ref` (not `this`) and resolve inside the marshaled UI dispatch.
-
-## Recent topology decisions (DO NOT regress without discussion)
-
-- **Out-of-process rdphost** is the whole reason this project exists. Don't collapse mstscax back in-process.
-- **Rail + flyout are MainWindow-level**, not per-tab. This is what makes tab tear-away (shipped) clean — each torn window gets its own rail/flyout for free.
-- **AtlAxWin starts at the popup's current client size**, not a hardcoded value. The original 800×600 hardcode caused mstscax to bake in 800×600 as the session area regardless of how big the popup was — manifested as "wonky offset" credential UI.
-- **Popup follows mstscax-reported size via `OnRemoteDesktopSizeChange`**. Don't guard out `OnDesktopResized` events — we want them to drive the popup pin.
-- **Settings + log live in `%LOCALAPPDATA%\hyprv\`**, not next to the .exe. MSIX install dirs are read-only.
-- **App Settings is a tab, not a dialog.** Instant-apply on every control; appearance changes that need a relaunch arm a restart banner. Settings tab is deduped (singleton); closing it as the last tab exits the program (same as the last welcome tab).
-- **Backdrop controllers, not `*Backdrop` wrappers.** `MicaController` / `DesktopAcrylicController` give us `IsInputActive=true` (Acrylic stays vibrant on deactivation) and `TintOpacity` for the intensity slider. Don't reach back for `MicaBackdrop` / `DesktopAcrylicBackdrop`.
-- **Black mode = pure-black tint on the active controller**, not a backdrop-off case. `TintColor=RGB(8,8,8) + LuminosityOpacity=1.0`. Stacks with the user's intensity slider.
-- **Single confirmation entry point.** All destructive actions go through `hyprv::app::ui::ConfirmAndAct`. Adding a new destructive action MUST add the key to `DefaultConfirmationEnabled` (Settings.cpp) AND the `kConfirmEntries` table (AppSettingsPage.xaml.cpp).
-- **Per-VM `vmPrefs` are sparse.** Only VMs the user has touched persist. `EnhancedSessionEverSupported` is sticky-true (positive observation only) so transient "no LIS" snapshots don't grey the toggle.
-- **Enhanced session pref acts as an opt-OUT**, not an override. `StartConnection` uses `enhancedSessionAvailable AND userPref`. Pref-on for a guest that can't do enhanced is a no-op.
-- **VmTabPage placeholder background is `Transparent`**, not `ApplicationPageBackgroundThemeBrush`. The window's backdrop tint should show through so the placeholder reads continuous with the rest of the chrome in all themes.
-- **Closing the last non-VM tab exits the program**, regardless of whether it's a welcome tab or the settings tab. VM tabs special-case: closing the last VM tab opens a welcome tab instead.
-
-## Sibling project
-
-`vmplex-ws` is the C#/WPF **VMPlex** predecessor — a useful reference for mstscax property setups, WMI query patterns, and VM lifecycle nuances. We've borrowed several non-obvious mstscax property settings from its `Rdp/RdpClient.cs` — `EnableFrameBufferRedirection`, `DesktopScaleFactor`, etc.
+`cargo xtask package` builds x64 and ARM64 and makes the MSIX bundle and the `.appinstaller` from the templates in `packaging/`. The version is the one in `Cargo.toml`. See the `release` skill and gotchas #51 to #53, #62 and #63.

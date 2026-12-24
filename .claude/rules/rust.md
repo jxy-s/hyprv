@@ -5,9 +5,9 @@ paths:
   - "packaging/**"
 ---
 
-# crates/ — the Rust + GPUI app
+# crates/ — hyprv
 
-`hyprv.exe` and `hyprv-rdphost.exe` in Rust. They speak the same wire contract as the C++ pair (`src/shared/RdpIpc.h`), so either app works with either host. The app shares `settings.json` with the C++ app in `src/app`.
+`hyprv.exe` (Rust, GPUI) and its session host `hyprv-rdphost.exe`. They share `hyprv-core`, including the wire contract in `ipc.rs`. How it fits together: `docs/ARCHITECTURE.md`.
 
 ## Layout
 
@@ -43,9 +43,9 @@ target\debug\hyprv.exe --data-dir <temp dir>
 ```
 
 - **Always pass `--data-dir` when testing.** Without it the app uses the real settings and reconnects the saved tabs.
-- `hyprv.exe` starts the rdphost next to it. `--rdphost <path>` picks another one, for example the C++ build.
+- `hyprv.exe` starts the rdphost next to it. `--rdphost <path>` picks another one.
 - Live Hyper-V tests are ignored by default: `cargo test -p hyprv-core --test ops -- --ignored --test-threads=1` (about 4 minutes) and `--test devices`. They create and delete their own `hyprv-port-*` VMs. Keep them single-threaded, because Hyper-V's WMI provider drops out under parallel load.
 
 ## Release
 
-`cargo xtask package` builds both architectures and bundles them into `dist/rust/`; `--sign` also signs, which needs `az login`. It never publishes. The version lives only in `Cargo.toml` (`[workspace.package]`). Gotchas #62 and #63.
+`cargo xtask package` builds both architectures and bundles them into `dist/rust/`; `--sign` also signs, which needs `az login`. It never publishes. The version lives only in `Cargo.toml` (`[workspace.package]`). Gotchas #51 to #53, #62 and #63.
