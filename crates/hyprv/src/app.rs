@@ -11,7 +11,9 @@ use hyprv_core::{
 };
 
 use crate::{
-    dialogs, menus, session, theme,
+    dialogs, menus, session,
+    sign::Sign,
+    theme,
     workspace::{self, Workspace},
 };
 
@@ -114,11 +116,21 @@ pub fn act(
     cx.spawn(async move |cx| {
         if let Err(e) = task.await {
             hyprv_core::log!("[ui] operation failed: {e:#}");
-            let title = error_title(&name, e.is::<OutcomeUnknown>());
-            cx.update(|cx| dialogs::error_over(window, title, format!("{e:#}"), cx));
+            let unknown = e.is::<OutcomeUnknown>();
+            let title = error_title(&name, unknown);
+            let sign = error_sign(unknown);
+            cx.update(|cx| dialogs::notice_over(sign, window, title, format!("{e:#}"), cx));
         }
     })
     .detach();
+}
+
+fn error_sign(outcome_unknown: bool) -> Sign {
+    if outcome_unknown {
+        Sign::Warning
+    } else {
+        Sign::Error
+    }
 }
 
 fn error_title(vm_name: &str, outcome_unknown: bool) -> String {
@@ -149,7 +161,8 @@ fn on_vm_event(event: VmEvent, cx: &mut App) {
             hyprv_core::log!("[ui] {vm_name}: {message}");
             if let Some(window) = front_window(cx) {
                 let title = error_title(&vm_name, outcome_unknown);
-                dialogs::error_over(window.handle, title, message, cx);
+                let sign = error_sign(outcome_unknown);
+                dialogs::notice_over(sign, window.handle, title, message, cx);
             }
         }
     }

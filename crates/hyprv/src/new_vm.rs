@@ -24,6 +24,7 @@ use windows::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessor
 use crate::{
     app,
     dialogs::{self, Submit, frame},
+    sign::Sign,
     theme::{self, BODY},
     ui, workspace,
 };
@@ -843,7 +844,8 @@ fn finish(name: &str, created: CreatedVm, window: &mut Window, cx: &mut App) {
             "The virtual machine was created, but not everything could be set up. You can finish in its settings.\n\n{}",
             failures.join("\n\n")
         );
-        dialogs::error_over(owner.handle, format!("{name} needs attention"), message, cx);
+        let title = format!("{name} needs attention");
+        dialogs::notice_over(Sign::Warning, owner.handle, title, message, cx);
     }
 }
 

@@ -24,14 +24,15 @@ use windows::Win32::{
         Controls::{
             SetWindowThemeAttribute, WTA_NONCLIENT, WTA_OPTIONS, WTNCA_NODRAWICON, WTNCA_NOSYSMENU,
         },
-        HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
+        HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi},
         Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetActiveWindow},
         Shell::{DefSubclassProc, SetWindowSubclass},
         WindowsAndMessaging::{
-            DefWindowProcW, GA_ROOT, GW_OWNER, GWLP_HWNDPARENT, GetAncestor, GetForegroundWindow,
-            GetWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, SW_RESTORE,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
-            SetWindowPos, ShowWindow, WM_NCACTIVATE, WS_CAPTION, WS_EX_DLGMODALFRAME, WS_POPUP,
+            DefWindowProcW, DestroyIcon, GA_ROOT, GW_OWNER, GWLP_HWNDPARENT, GetAncestor,
+            GetForegroundWindow, GetWindow, GetWindowRect, GetWindowThreadProcessId, HICON,
+            ICON_SMALL, IsIconic, IsWindow, SM_CXSMICON, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+            ShowWindow, WM_NCACTIVATE, WM_SETICON, WS_CAPTION, WS_EX_DLGMODALFRAME, WS_POPUP,
             WS_SYSMENU, WindowFromPoint,
         },
     },
@@ -201,9 +202,32 @@ pub fn set_frame_colors(window: isize, caption: Option<(COLORREF, COLORREF)>, bo
     set(DWMWA_BORDER_COLOR, border);
 }
 
-/// Takes the icon, and the menu behind it, out of a title bar.
-pub fn hide_title_icon(window: isize) {
-    let hidden = WTNCA_NODRAWICON | WTNCA_NOSYSMENU;
+/// An icon that lives as long as this does. Keep it until its window is gone.
+pub struct Icon(isize);
+
+impl Icon {
+    pub fn new(icon: HICON) -> Self {
+        Self(icon.0 as isize)
+    }
+}
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        unsafe { _ = DestroyIcon(HICON(self.0 as *mut _)) };
+    }
+}
+
+pub fn small_icon_size(dpi: u32) -> i32 {
+    unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }
+}
+
+/// Replaces the program's icon in a title bar, without the menu a click on it opens.
+/// Shows no icon if there is none to show.
+pub fn set_title_icon(window: isize, icon: Option<&Icon>) {
+    let hidden = match icon {
+        Some(_) => WTNCA_NOSYSMENU,
+        None => WTNCA_NOSYSMENU | WTNCA_NODRAWICON,
+    };
     let options = WTA_OPTIONS {
         dwFlags: hidden,
         dwMask: hidden,
@@ -215,7 +239,39 @@ pub fn hide_title_icon(window: isize) {
             (&raw const options).cast(),
             size_of_val(&options) as u32,
         );
+        if let Some(icon) = icon {
+            SendMessageW(
+                hwnd(window),
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(icon.0)),
+            );
+        }
     }
+}
+
+/// Like [`set_title_icon`], for a window that sets an icon of its own later. Call it on
+/// that window's thread.
+pub fn keep_title_icon(window: isize, icon: Option<&Icon>) {
+    unsafe extern "system" fn proc(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _: usize,
+        icon: usize,
+    ) -> LRESULT {
+        let lparam = if message == WM_SETICON {
+            LPARAM(icon as isize)
+        } else {
+            lparam
+        };
+        unsafe { DefSubclassProc(window, message, wparam, lparam) }
+    }
+    if let Some(icon) = icon {
+        unsafe { _ = SetWindowSubclass(hwnd(window), Some(proc), 1, icon.0 as usize) };
+    }
+    set_title_icon(window, icon);
 }
 
 /// Rounds a borderless window and gives it a border, like a framed one. Returns false on

@@ -19,6 +19,7 @@ use crate::{
     app,
     dialogs::{Confirm, confirm_and_act},
     popup_menu::{self, Colors, Row},
+    sign::Sign,
     theme,
     ui::vm_name,
     win, workspace,
@@ -30,7 +31,7 @@ mod embedded {
     gpui_kit_assets::icon_assets!(
         pub MenuIcons,
         [
-            Bug, Camera, Check, ClipboardPaste, Undo, Keyboard, MonitorUp, Pause, Pencil, Play, Plug,
+            Bug, Camera, Check, CircleX, ClipboardPaste, FolderOpen, Monitor, TriangleAlert, Undo, Keyboard, MonitorUp, Pause, Pencil, Play, Plug,
             Power, RotateCcw, RotateCw, Save, Settings, Trash, ZapOff
         ]
     );
@@ -176,20 +177,25 @@ pub fn vm_menu(guid: &str, cx: &App) -> Menu {
             });
         }
     };
-    let ask_then_change =
-        |key: &'static str, title: &'static str, accept: &'static str, body: String, state| {
-            let act = change(state);
-            move |window: &mut Window, cx: &mut App| {
-                let confirm = Confirm {
-                    key,
-                    title: title.into(),
-                    body: body.into(),
-                    accept: accept.into(),
-                    checkbox: None,
-                };
-                confirm_and_act(confirm, window, cx, move |_, window, cx| act(window, cx));
-            }
-        };
+    let ask_then_change = |key: &'static str,
+                           sign: Sign,
+                           title: &'static str,
+                           accept: &'static str,
+                           body: String,
+                           state| {
+        let act = change(state);
+        move |window: &mut Window, cx: &mut App| {
+            let confirm = Confirm {
+                key,
+                sign,
+                title: title.into(),
+                body: body.into(),
+                accept: accept.into(),
+                checkbox: None,
+            };
+            confirm_and_act(confirm, window, cx, move |_, window, cx| act(window, cx));
+        }
+    };
 
     let mut menu = Menu::new()
         .item("Start / Resume", IconName::Play, startable && settled, {
@@ -203,6 +209,7 @@ pub fn vm_menu(guid: &str, cx: &App) -> Menu {
             running,
             ask_then_change(
                 "pause",
+                Sign::About(IconName::Pause),
                 "Pause virtual machine",
                 "Pause",
                 format!(
@@ -218,6 +225,7 @@ pub fn vm_menu(guid: &str, cx: &App) -> Menu {
             running,
             ask_then_change(
                 "save",
+                Sign::About(IconName::Save),
                 "Save virtual machine",
                 "Save",
                 format!(
@@ -235,6 +243,7 @@ pub fn vm_menu(guid: &str, cx: &App) -> Menu {
             running,
             ask_then_change(
                 "restart",
+                Sign::About(IconName::RotateCw),
                 "Restart virtual machine",
                 "Restart",
                 format!(
@@ -254,6 +263,7 @@ pub fn vm_menu(guid: &str, cx: &App) -> Menu {
                 move |window, cx| {
                     let confirm = Confirm {
                         key: "shutdown",
+                        sign: Sign::About(IconName::Power),
                         title: "Shut down virtual machine".into(),
                         body: format!(
                             "Shut down \"{name}\"?\n\nSends a graceful shutdown request through \
@@ -278,6 +288,7 @@ pub fn vm_menu(guid: &str, cx: &App) -> Menu {
             running || paused,
             ask_then_change(
                 "reset",
+                Sign::Warning,
                 "Reset virtual machine",
                 "Reset",
                 format!(
@@ -295,6 +306,7 @@ pub fn vm_menu(guid: &str, cx: &App) -> Menu {
             running || paused,
             ask_then_change(
                 "turnOff",
+                Sign::Warning,
                 "Turn off virtual machine",
                 "Turn off",
                 format!(
@@ -311,6 +323,7 @@ pub fn vm_menu(guid: &str, cx: &App) -> Menu {
             move |window, cx| {
                 let confirm = Confirm {
                     key: "deleteVm",
+                    sign: Sign::Warning,
                     title: "Delete VM".into(),
                     body: format!(
                         "Permanently delete \"{name}\"?\n\nThis removes the VM's configuration \
@@ -335,6 +348,7 @@ pub fn vm_menu(guid: &str, cx: &App) -> Menu {
             let verb = if enhanced { "Disable" } else { "Enable" };
             let confirm = Confirm {
                 key: "toggleEnhancedSession",
+                sign: Sign::About(IconName::MonitorUp),
                 title: "Enhanced session".into(),
                 body: format!(
                     "{verb} enhanced sessions for \"{name}\"?\n\nAn open session reconnects."
@@ -419,6 +433,7 @@ pub fn confirm_start(
     };
     let confirm = Confirm {
         key: "startResume",
+        sign: Sign::About(IconName::Play),
         title: format!("{verb} virtual machine").into(),
         body: format!("{verb} \"{}\"?", name_of(vm)).into(),
         accept: verb.into(),
@@ -431,6 +446,7 @@ pub fn take_snapshot(guid: String, window: &mut Window, cx: &mut App) {
     let vm = app::vms(cx).by_guid(&guid);
     let confirm = Confirm {
         key: "takeSnapshot",
+        sign: Sign::About(IconName::Camera),
         title: "Take snapshot".into(),
         body: format!("Take a snapshot of \"{}\"?", name_of(vm.as_ref())).into(),
         accept: "Take snapshot".into(),
@@ -457,6 +473,7 @@ fn revert(guid: String, window: &mut Window, cx: &mut App) {
     };
     let confirm = Confirm {
         key: "revertToLastSnapshot",
+        sign: Sign::Warning,
         title: "Revert to snapshot".into(),
         body: format!("Revert to \"{name}\"?\n\nThe virtual machine's current state will be lost.")
             .into(),

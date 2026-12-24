@@ -23,12 +23,13 @@ use crate::{
     dialogs,
     drag_ghost::Ghost,
     flyout::Flyout,
-    menus,
+    menus::{self, IconName},
     new_vm::NewVm,
     rail::Rail,
     remote_host_dialog::RemoteHostDialog,
     remote_tab::RemoteTab,
     session::Host,
+    sign::Sign,
     tabs::Tab,
     theme::{self, BODY},
     ui::{glyph, icons, text_tooltip},
@@ -1116,7 +1117,7 @@ pub fn open_primary(cx: &mut App) {
         }
         cx.update(|cx| {
             if let Some(warning) = app::settings(cx).load_warning().map(str::to_owned) {
-                dialogs::error_over(window.handle, "Settings", warning, cx);
+                dialogs::notice_over(Sign::Warning, window.handle, "Settings", warning, cx);
             }
         });
     })
@@ -1292,6 +1293,7 @@ pub fn forget_remote(address: &str, cx: &mut App) {
 
 pub fn open_new_vm(window: &Window, cx: &mut App) {
     dialogs::open(
+        Sign::About(IconName::Monitor),
         "New Virtual Machine",
         NewVm::SIZE,
         window,
@@ -1304,7 +1306,8 @@ pub fn open_vm_settings(guid: &str, window: &Window, cx: &mut App) {
     let name = app::vms(cx).by_guid(guid).map(|vm| vm.element_name);
     let title = format!("Settings for {}", name.as_deref().unwrap_or(guid));
     let guid = guid.to_owned();
-    dialogs::open(title, VmSettings::SIZE, window, cx, |window, cx| {
+    let sign = Sign::About(IconName::Settings);
+    dialogs::open(sign, title, VmSettings::SIZE, window, cx, |window, cx| {
         cx.new(|cx| VmSettings::new(guid, window, cx))
     });
 }
@@ -1315,7 +1318,13 @@ pub fn open_remote_dialog(address: Option<String>, window: &Window, cx: &mut App
         Some(_) => "Edit remote host",
         None => "Add remote host",
     };
-    dialogs::open(title, RemoteHostDialog::SIZE, window, cx, |window, cx| {
-        cx.new(|cx| RemoteHostDialog::new(address, window, cx))
-    });
+    let sign = Sign::About(IconName::Plug);
+    dialogs::open(
+        sign,
+        title,
+        RemoteHostDialog::SIZE,
+        window,
+        cx,
+        |window, cx| cx.new(|cx| RemoteHostDialog::new(address, window, cx)),
+    );
 }

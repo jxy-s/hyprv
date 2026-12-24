@@ -25,6 +25,7 @@ use crate::{
     dialogs::{Confirm, confirm_and_act, prompt},
     menus::{self, IconName, Menu},
     rail::{ListKey, below_item, group_header},
+    sign::Sign,
     theme::{self, BODY},
     ui::{ROW, glyph_label, row, text_tooltip, vm_name},
 };
@@ -333,6 +334,7 @@ fn snapshot_menu(guid: &str, path: &str, cx: &App) -> Menu {
         let confirm = if subtree {
             Confirm {
                 key: "deleteSnapshotSubtree",
+                sign: Sign::Warning,
                 title: "Delete snapshot subtree".into(),
                 body: format!(
                     "Delete \"{shown}\" and ALL its descendants?\n\nThis can't be undone."
@@ -344,6 +346,7 @@ fn snapshot_menu(guid: &str, path: &str, cx: &App) -> Menu {
         } else {
             Confirm {
                 key: "deleteSnapshot",
+                sign: Sign::Warning,
                 title: "Delete snapshot".into(),
                 body: format!(
                     "Delete \"{shown}\"?\n\nThis can't be undone. Child snapshots stay; their \
@@ -369,6 +372,7 @@ fn snapshot_menu(guid: &str, path: &str, cx: &App) -> Menu {
             let (guid, path) = ids();
             let confirm = Confirm {
                 key: "applySnapshot",
+                sign: Sign::Warning,
                 title: "Apply snapshot".into(),
                 body: format!(
                     "Apply \"{shown}\"?\n\nThe virtual machine's current state will be lost."

@@ -14,6 +14,7 @@ mod rail;
 mod remote_host_dialog;
 mod remote_tab;
 mod session;
+mod sign;
 mod tabs;
 mod theme;
 mod ui;

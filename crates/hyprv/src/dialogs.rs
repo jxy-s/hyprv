@@ -17,6 +17,8 @@ use gpui_kit::{
 
 use crate::{
     app::{self, Shell, WindowEntry},
+    menus::IconName,
+    sign::Sign,
     theme::{self, BODY},
     win,
 };
@@ -33,6 +35,8 @@ actions!(dialog, [Dismiss, Submit]);
 #[derive(Default)]
 struct Modals {
     open: Vec<Modal>,
+    /// Title bar icons by window.
+    icons: Vec<(isize, win::Icon)>,
     /// Dialogs GPUI has yet to destroy. Destroying one re-enables its owner, so nothing
     /// new may block that owner before then.
     closing: Vec<isize>,
@@ -85,17 +89,19 @@ pub fn workspace_window(id: WindowId, cx: &App) -> Option<WindowEntry> {
 /// Opens `build`'s view as a dialog over `window`, on top of any dialog already there.
 /// `size` excludes the title bar and shrinks to fit the screen.
 pub fn open<V: Render>(
+    sign: Sign,
     title: impl Into<SharedString>,
     size: Size<Pixels>,
     window: &Window,
     cx: &mut App,
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
 ) {
-    open_over(window.window_handle(), title.into(), size, cx, build);
+    open_over(window.window_handle(), sign, title.into(), size, cx, build);
 }
 
 fn open_over<V: Render>(
     over: AnyWindowHandle,
+    sign: Sign,
     title: SharedString,
     size: Size<Pixels>,
     cx: &mut App,
@@ -157,7 +163,11 @@ fn open_over<V: Render>(
                 }
                 cx.global_mut::<Modals>().open.push(modal);
                 theme::apply_to_window(window, cx);
-                win::hide_title_icon(modal.hwnd);
+                let icon = sign.icon(win::dpi(modal.hwnd), cx);
+                win::set_title_icon(modal.hwnd, icon.as_ref());
+                if let Some(icon) = icon {
+                    cx.global_mut::<Modals>().icons.push((modal.hwnd, icon));
+                }
                 window.on_window_should_close(cx, |window, cx| {
                     let id = window.window_handle().window_id();
                     let allowed = !is_busy(id, cx);
@@ -244,6 +254,8 @@ fn release(id: WindowId, cx: &mut App) {
                 .await;
         }
         cx.update(|cx| {
+            let icons = &mut cx.global_mut::<Modals>().icons;
+            icons.retain(|(hwnd, _)| *hwnd != modal.hwnd);
             let entry = cx
                 .global::<Shell>()
                 .windows
@@ -287,6 +299,17 @@ pub fn error_over(
     message: impl Into<SharedString>,
     cx: &mut App,
 ) {
+    notice_over(Sign::Error, window, title, message, cx);
+}
+
+/// Like [`error_over`], for what may not be an error.
+pub fn notice_over(
+    sign: Sign,
+    window: AnyWindowHandle,
+    title: impl Into<SharedString>,
+    message: impl Into<SharedString>,
+    cx: &mut App,
+) {
     let window = match workspace_window(window.window_id(), cx) {
         Some(_) => window,
         None => match app::front_window(cx) {
@@ -296,6 +319,7 @@ pub fn error_over(
     };
     show_message(
         Message {
+            sign,
             title: title.into(),
             body: message.into(),
             accept: None,
@@ -312,6 +336,8 @@ pub fn error_over(
 pub struct Confirm {
     /// The settings key of this question.
     pub key: &'static str,
+    /// A warning if the action loses anything, else the action's icon in the menu.
+    pub sign: Sign,
     pub title: SharedString,
     pub body: SharedString,
     /// Names the action on its button.
@@ -336,6 +362,7 @@ pub fn confirm_and_act(
     let owner = window.window_handle();
     show_message(
         Message {
+            sign: confirm.sign,
             title: confirm.title,
             body: confirm.body,
             accept: Some(confirm.accept),
@@ -368,6 +395,7 @@ pub fn prompt(
     let owner = window.window_handle();
     show_message(
         Message {
+            sign: Sign::About(IconName::Pencil),
             title: title.into(),
             body: label.into(),
             accept: Some(button.into()),
@@ -391,6 +419,7 @@ pub fn prompt(
 }
 
 struct Message {
+    sign: Sign,
     title: SharedString,
     body: SharedString,
     /// Without it the only button is OK.
@@ -433,9 +462,10 @@ fn show_message(
     if message.checkbox.is_some() || message.input.is_some() {
         height += px(40.);
     }
-    let title = message.title.clone();
+    let (sign, title) = (message.sign, message.title.clone());
     open_over(
         over,
+        sign,
         title,
         size(MESSAGE_WIDTH, height),
         cx,

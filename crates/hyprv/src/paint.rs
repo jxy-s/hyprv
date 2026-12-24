@@ -9,18 +9,22 @@ use windows::{
         Foundation::{COLORREF, RECT, SIZE},
         Graphics::Gdi::{
             AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
-            BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW,
+            BLENDFUNCTION, CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW,
             CreateSolidBrush, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DeleteDC, DeleteObject, DrawTextW,
-            FillRect, GetTextExtentPoint32W, HDC, HFONT, LOGFONTW, SelectObject, SetBkMode,
-            SetTextColor, TRANSPARENT,
+            FillRect, GetTextExtentPoint32W, HBITMAP, HDC, HFONT, LOGFONTW, SelectObject,
+            SetBkMode, SetTextColor, TRANSPARENT,
         },
         UI::{
             HiDpi::SystemParametersInfoForDpi,
-            WindowsAndMessaging::{NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS},
+            WindowsAndMessaging::{
+                CreateIconIndirect, ICONINFO, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS,
+            },
         },
     },
     core::w,
 };
+
+use crate::win;
 
 pub fn scaled(logical: i32, dpi: u32) -> i32 {
     (logical * dpi as i32 + 48) / 96
@@ -140,31 +144,11 @@ impl Mask {
 
     pub fn draw(&self, dc: HDC, x: i32, y: i32, color: COLORREF) {
         let (w, h) = (self.width, self.height);
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                // Top row first.
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
+        // AlphaBlend wants the color multiplied by the alpha.
+        let Some(bitmap) = self.bitmap(color, true) else {
+            return;
         };
-        let [r, g, b, _] = color.0.to_le_bytes();
-        let mut bits: *mut c_void = std::ptr::null_mut();
         unsafe {
-            let Ok(bitmap) = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)
-            else {
-                return;
-            };
-            let pixels = std::slice::from_raw_parts_mut(bits.cast::<[u8; 4]>(), self.alpha.len());
-            for (pixel, &alpha) in pixels.iter_mut().zip(&self.alpha) {
-                let premultiplied = |c: u8| (u32::from(c) * u32::from(alpha) / 255) as u8;
-                *pixel = [premultiplied(b), premultiplied(g), premultiplied(r), alpha];
-            }
             let source = CreateCompatibleDC(Some(dc));
             let old = SelectObject(source, bitmap.into());
             let blend = BLENDFUNCTION {
@@ -178,5 +162,52 @@ impl Mask {
             _ = DeleteDC(source);
             _ = DeleteObject(bitmap.into());
         }
+    }
+
+    pub fn icon(&self, color: COLORREF) -> Option<win::Icon> {
+        let bitmap = self.bitmap(color, false)?;
+        unsafe {
+            // Required, but the alpha channel decides.
+            let mask = CreateBitmap(self.width, self.height, 1, 1, None);
+            let info = ICONINFO {
+                fIcon: true.into(),
+                hbmMask: mask,
+                hbmColor: bitmap,
+                ..Default::default()
+            };
+            let icon = CreateIconIndirect(&info).ok();
+            _ = DeleteObject(mask.into());
+            _ = DeleteObject(bitmap.into());
+            icon.map(win::Icon::new)
+        }
+    }
+
+    fn bitmap(&self, color: COLORREF, premultiplied: bool) -> Option<HBITMAP> {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: self.width,
+                // Top row first.
+                biHeight: -self.height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let [r, g, b, _] = color.0.to_le_bytes();
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let (bitmap, pixels) = unsafe {
+            let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            let pixels = std::slice::from_raw_parts_mut(bits.cast::<[u8; 4]>(), self.alpha.len());
+            (bitmap, pixels)
+        };
+        for (pixel, &alpha) in pixels.iter_mut().zip(&self.alpha) {
+            let scale = if premultiplied { u32::from(alpha) } else { 255 };
+            let channel = |c: u8| (u32::from(c) * scale / 255) as u8;
+            *pixel = [channel(b), channel(g), channel(r), alpha];
+        }
+        Some(bitmap)
     }
 }

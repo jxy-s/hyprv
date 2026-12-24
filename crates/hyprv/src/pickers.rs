@@ -1,6 +1,8 @@
 //! The system's file dialogs, with a title and a filter. Each blocks `window` while it is
 //! open and gives `None` when cancelled.
 
+use std::cell::RefCell;
+
 use anyhow::{Context as _, Result};
 use gpui_kit::{App, AppContext as _, Task, Window};
 use windows::{
@@ -25,7 +27,12 @@ use windows::{
     core::{HSTRING, PCWSTR},
 };
 
-use crate::win;
+use crate::{menus::IconName, sign, win};
+
+thread_local! {
+    /// For the dialogs of this thread.
+    static ICON: RefCell<Option<win::Icon>> = const { RefCell::new(None) };
+}
 
 /// A label and its pattern, such as `("Disc image (*.iso)", "*.iso")`.
 type Filter = (&'static str, &'static str);
@@ -74,12 +81,13 @@ pub fn pick_folder(title: &'static str, window: &Window, cx: &App) -> Task<Optio
 
 fn pick(title: &'static str, kind: Kind, window: &Window, cx: &App) -> Task<Option<String>> {
     let owner = win::hwnd_of(window);
+    let icon = sign::system_icon(IconName::FolderOpen, win::dpi(owner), cx);
     let (tx, rx) = async_channel::bounded(1);
     // The dialogs need a single-threaded apartment and pump messages while they are open.
     let picker = std::thread::Builder::new()
         .name("file-picker".into())
         .spawn(move || {
-            _ = tx.try_send(show(title, kind, owner));
+            _ = tx.try_send(show(title, kind, owner, icon));
         });
     if let Err(e) = picker {
         hyprv_core::log!("[picker] {title:?}: {e}");
@@ -99,22 +107,23 @@ impl Drop for Apartment {
     }
 }
 
-/// Hides the program's icon, which the system's dialogs take from their owner, in every
-/// window this thread activates.
-struct NoTitleIcons(Option<HHOOK>);
-impl NoTitleIcons {
-    fn new() -> Self {
+/// Gives every window this thread activates an icon in place of the program's, which the
+/// system's dialogs would show.
+struct TitleIcons(Option<HHOOK>);
+impl TitleIcons {
+    fn new(icon: Option<win::Icon>) -> Self {
         unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             if code == HCBT_ACTIVATE as i32 {
-                win::hide_title_icon(wparam.0 as isize);
+                ICON.with_borrow(|icon| win::keep_title_icon(wparam.0 as isize, icon.as_ref()));
             }
             unsafe { CallNextHookEx(None, code, wparam, lparam) }
         }
+        ICON.set(icon);
         let thread = unsafe { GetCurrentThreadId() };
         Self(unsafe { SetWindowsHookExW(WH_CBT, Some(hook), None, thread) }.ok())
     }
 }
-impl Drop for NoTitleIcons {
+impl Drop for TitleIcons {
     fn drop(&mut self) {
         if let Some(hook) = self.0 {
             unsafe { _ = UnhookWindowsHookEx(hook) };
@@ -122,7 +131,7 @@ impl Drop for NoTitleIcons {
     }
 }
 
-fn show(title: &str, kind: Kind, owner: isize) -> Result<Option<String>> {
+fn show(title: &str, kind: Kind, owner: isize, icon: Option<win::Icon>) -> Result<Option<String>> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
             .ok()
@@ -153,7 +162,7 @@ fn show(title: &str, kind: Kind, owner: isize) -> Result<Option<String>> {
             Kind::Folder => options |= FOS_PICKFOLDERS,
         }
         dialog.SetOptions(options)?;
-        let _icons = NoTitleIcons::new();
+        let _icons = TitleIcons::new(icon);
         match dialog.Show(Some(HWND(owner as *mut _))) {
             Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
             shown => shown?,
