@@ -1,4 +1,5 @@
-//! Device edits against real Hyper-V, each on a throwaway VM that stays off.
+//! Device edits against real Hyper-V, each on a throwaway VM that stays off
+//! unless the case is about a running one.
 //!
 //! `cargo test -p hyprv-core --test devices -- --ignored`
 //!
@@ -348,6 +349,60 @@ fn disks_gen2() {
 fn disks_gen1() {
     let vm = TestVm::new("disk1", 1);
     disks(&vm, &vm.controllers()[0]);
+}
+
+/// SCSI disks come and go while a VM runs; IDE ones do not.
+fn hot_disks(vm: &TestVm) {
+    let controllers = vm.controllers();
+    let scsi = match controllers.iter().find(|c| c.label.starts_with("SCSI")) {
+        Some(c) => c.controller_ref.clone(),
+        None => {
+            MANAGER.add_scsi_controller(&vm.guid).unwrap();
+            let added = vm.controllers();
+            let scsi = added.iter().find(|c| c.label.starts_with("SCSI"));
+            scsi.unwrap().controller_ref.clone()
+        }
+    };
+    powershell(&format!("Start-VM -Name '{}'", vm.name)).unwrap();
+
+    let path = vm.file("hot.vhdx");
+    MANAGER
+        .create_and_attach_vhd(&vm.guid, &path, 64 * MB, true, Some(&scsi), None)
+        .unwrap();
+    let disk = vm.disks().remove(0);
+    assert_eq!(disk.path, path);
+    MANAGER
+        .set_disk_qos(&vm.guid, &disk.vhd_ref, 100, 2000)
+        .unwrap();
+    let limited = vm.disks().remove(0);
+    assert_eq!((limited.iops_min, limited.iops_max), (100, 2000));
+    MANAGER
+        .detach_vhd(&vm.guid, Some(&disk.vhd_ref), &disk.drive_ref)
+        .unwrap();
+    assert_eq!(vm.disks(), []);
+
+    if let Some(ide) = controllers.iter().find(|c| c.label.starts_with("IDE")) {
+        let error = MANAGER
+            .attach_vhd(&vm.guid, &path, Some(&ide.controller_ref), None)
+            .unwrap_err();
+        println!("attaching to IDE while running: {error:#}");
+        assert_eq!(vm.disks(), []);
+    }
+    let state = powershell(&format!("(Get-VM -Name '{}').State", vm.name));
+    assert_eq!(state.unwrap(), "Running");
+    powershell(&format!("Stop-VM -Name '{}' -TurnOff -Force", vm.name)).unwrap();
+}
+
+#[test]
+#[ignore = "creates a VM"]
+fn hot_disks_gen2() {
+    hot_disks(&TestVm::new("hot2", 2));
+}
+
+#[test]
+#[ignore = "creates a VM"]
+fn hot_disks_gen1() {
+    hot_disks(&TestVm::new("hot1", 1));
 }
 
 fn serial_ports(vm: &TestVm) {
