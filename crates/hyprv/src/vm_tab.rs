@@ -501,7 +501,10 @@ impl SessionOwner for VmTab {
             RdpEvent::Disconnected {
                 fatal, description, ..
             } => self.on_disconnected(fatal, description, cx),
-            RdpEvent::Error(code) => self.fail(session::error_text(code, "this VM"), cx),
+            RdpEvent::Error(code) => self.fail(
+                session::error_text(code, "this VM. Make sure the VM is running and try again"),
+                cx,
+            ),
             // A host that already reported its disconnection may exit while the tab
             // waits to reconnect.
             RdpEvent::ChildExited { exit_code } => {
