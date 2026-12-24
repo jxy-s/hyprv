@@ -3,6 +3,10 @@
 Archive of shipped work, appended over time. **You usually don't need to read this** — it's history. Active work lives in [`../roadmap.md`](../roadmap.md); settled rationale in [`../decisions.md`](../decisions.md). Index: [`../../PLAN.md`](../../PLAN.md).
 
 ---
+**✅ Done — Rust port (1.1.0)**
+- hyprv, its session host and the packaging were rewritten in Rust with GPUI. The C++/WinUI 3 sources are gone; `v1.0.0.1` is the last release made from them.
+- **Everything below describes the C++ app.** Its file and class names no longer exist, and neither do gotchas whose numbers are missing from `docs/GOTCHAS.md`.
+
 **✅ Done — core platform**
 - C++/WinRT WinUI 3 scaffold; unpackaged dev build works end-to-end
 - Multi-tab VM sessions, per-tab `hyprv-rdphost.exe` child, clean teardown on tab close
