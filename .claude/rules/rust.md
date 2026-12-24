@@ -16,6 +16,7 @@ paths:
 | `crates/hyprv-core` | No UI. `wmi.rs`, `vm/` (poller and every VM operation), `settings.rs`, `log.rs`, `ipc.rs`, `pipe.rs`, `rdp.rs` |
 | `crates/hyprv` | Windows, tabs, pages, dialogs, theme |
 | `crates/hyprv-rdphost` | The per-session process around the Remote Desktop control. `mstsc.rs` calls the control through vtable slots, and its test checks them against the installed control |
+| `crates/xtask` | Developer tasks (`cargo xtask`). A plain `cargo build` skips it |
 
 Every module starts with a `//!` line saying what it is for. Start there.
 
@@ -47,4 +48,4 @@ target\debug\hyprv.exe --data-dir <temp dir>
 
 ## Release
 
-`pwsh tools/make-msix-rust.ps1` builds, bundles and signs into `dist/rust/` (`-SkipSign` for an unsigned bundle). The version lives only in `Cargo.toml` (`[workspace.package]`). Gotchas #62 and #63.
+`cargo xtask package` builds both architectures and bundles them into `dist/rust/`; `--sign` also signs, which needs `az login`. It never publishes. The version lives only in `Cargo.toml` (`[workspace.package]`). Gotchas #62 and #63.

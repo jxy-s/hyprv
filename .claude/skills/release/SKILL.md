@@ -5,7 +5,7 @@ description: Build and ship a hyprv Release as a signed MSIX bundle (x64 + ARM64
 
 # Release / distribution
 
-This covers the C++ app. The Rust app ships with `pwsh tools/make-msix-rust.ps1`, which takes its version from `Cargo.toml` and needs no runtime assets; see `.claude/rules/rust.md`.
+This covers the C++ app. The Rust app ships with `cargo xtask package --sign`, which takes its version from `Cargo.toml` and needs no runtime assets; see `.claude/rules/rust.md`.
 
 Debug = unpackaged. **Release ships as a signed MSIX bundle (x64 + ARM64) via an `.appinstaller`** on GitHub Releases (`github.com/jxy-s/hyprv`). One sequence:
 

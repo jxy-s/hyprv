@@ -2,11 +2,15 @@
 
 use std::{env, fs, path::PathBuf, process::Command};
 
+#[path = "sdk.rs"]
+mod sdk;
+
 /// Compiles `script` and links it into the program. `VERSION` and `VERSION_STRING` in its
 /// `version.h` come from the crate. `inputs` are the files the script includes.
 pub fn embed(script: &str, inputs: &[&str]) {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=../resources.rs");
+    println!("cargo::rerun-if-changed=../sdk.rs");
     println!("cargo::rerun-if-changed={script}");
     for input in inputs {
         println!("cargo::rerun-if-changed={input}");
@@ -25,7 +29,12 @@ pub fn embed(script: &str, inputs: &[&str]) {
     .unwrap();
 
     let resource = out.join("resources.res");
-    let rc = resource_compiler();
+    let host = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    };
+    let rc = sdk::tool(host, "rc.exe").expect("the Windows SDK is not installed");
     let output = Command::new(&rc)
         .arg("/nologo")
         .arg("/i")
@@ -42,41 +51,4 @@ pub fn embed(script: &str, inputs: &[&str]) {
         String::from_utf8_lossy(&output.stderr)
     );
     println!("cargo::rustc-link-arg-bins={}", resource.display());
-}
-
-/// `rc.exe` of the newest installed Windows SDK. It is on `PATH` only in a developer prompt.
-fn resource_compiler() -> PathBuf {
-    let host = if env::var("HOST").unwrap().starts_with("aarch64") {
-        "arm64"
-    } else {
-        "x64"
-    };
-    let query = Command::new("reg")
-        .args([
-            "query",
-            r"HKLM\SOFTWARE\Microsoft\Windows Kits\Installed Roots",
-            "/v",
-            "KitsRoot10",
-            "/reg:32",
-        ])
-        .output()
-        .expect("couldn't run reg.exe");
-    let text = String::from_utf8_lossy(&query.stdout);
-    let root = text
-        .split_once("REG_SZ")
-        .expect("the Windows SDK is not installed")
-        .1
-        .trim();
-    fs::read_dir(PathBuf::from(root).join("bin"))
-        .expect("the Windows SDK has no bin folder")
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let name = entry.file_name().into_string().ok()?;
-            let version: Vec<u32> = name.split('.').map_while(|n| n.parse().ok()).collect();
-            let rc = entry.path().join(host).join("rc.exe");
-            (version.len() == 4 && rc.is_file()).then_some((version, rc))
-        })
-        .max()
-        .expect("the Windows SDK has no rc.exe")
-        .1
 }

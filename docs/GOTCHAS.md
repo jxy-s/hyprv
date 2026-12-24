@@ -291,7 +291,7 @@ These are the subtle, expensive-to-rediscover invariants behind hyprv. **This fi
 
 62. **(Rust app) Don't add an application manifest to `hyprv.exe` — GPUI already embeds one** (PerMonitorV2, the Windows 10 compatibility ID, Common Controls 6, SegmentHeap). `crates/hyprv/build.rs` embeds only the icon and VERSIONINFO. The icon must keep resource ID 1, which is where GPUI loads the window icon from.
 
-63. **(Rust app) `resources.pri` must be indexed from the package ROOT**, or the logo paths in the manifest don't resolve (`packaging/priconfig.xml`, `tools/make-msix-rust.ps1`). The package has no framework dependency because the script links the CRT statically into both EXEs; a plain `cargo build` still needs the VC++ runtime. #50 and #51's runtime `<Dependencies>` apply to the C++ package only.
+63. **(Rust app) `resources.pri` must be indexed from the package ROOT**, or the logo paths in the manifest don't resolve (`packaging/priconfig.xml`, `crates/xtask`). The package has no framework dependency because `cargo xtask package` links the CRT statically into both EXEs; a plain `cargo build` still needs the VC++ runtime. #50 and #51's runtime `<Dependencies>` apply to the C++ package only.
 
 64. **(Rust app) The Remote Desktop control's COM methods are called by vtable slot, so a wrong number silently calls a neighbour.** `crates/hyprv-rdphost/src/mstsc.rs` lists slot, name and argument types; its test compares all three with the type library in the installed `mstscax.dll`. Run it after adding a method. The container is the system's `atl.dll` (class `AtlAxWin`), not the toolset's `AtlAxWin140`.
 

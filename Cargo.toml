@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/hyprv-core", "crates/hyprv", "crates/hyprv-rdphost"]
+members = ["crates/hyprv-core", "crates/hyprv", "crates/hyprv-rdphost", "crates/xtask"]
+default-members = ["crates/hyprv-core", "crates/hyprv", "crates/hyprv-rdphost"]
 
 [workspace.package]
 version = "1.1.0"
